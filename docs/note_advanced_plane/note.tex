@@ -1,0 +1,567 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[french]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,tabularx,xcolor,tikz,enumitem,microtype,caption}
+\usepackage[most]{tcolorbox}
+\usepackage{algorithm,algpseudocode}
+\usepackage{listings}
+\usepackage{siunitx}
+\sisetup{locale=FR}
+\usepackage[hidelinks]{hyperref}
+\usetikzlibrary{arrows.meta,positioning,calc,fit}
+
+\definecolor{ink}{HTML}{1F2937}
+\definecolor{accent}{HTML}{1D4ED8}
+\definecolor{warn}{HTML}{B45309}
+\definecolor{ok}{HTML}{15803D}
+\definecolor{soft}{HTML}{EEF2FF}
+\definecolor{softwarn}{HTML}{FFF7ED}
+\definecolor{code}{HTML}{F3F4F6}
+
+\newtcolorbox{resume}[1][]{colback=soft,colframe=accent,boxrule=0.6pt,arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries,title=#1}
+\newtcolorbox{attention}[1][]{colback=softwarn,colframe=warn,boxrule=0.6pt,arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries,title=#1}
+\lstset{basicstyle=\ttfamily\small,backgroundcolor=\color{code},frame=none,columns=fullflexible,keepspaces=true,
+  aboveskip=6pt,belowskip=6pt,xleftmargin=4pt,showstringspaces=false,literate={é}{{\'e}}1 {è}{{\`e}}1 {à}{{\`a}}1}
+\algrenewcommand\algorithmicrequire{\textbf{Entrées :}}
+\algrenewcommand\algorithmicensure{\textbf{Sortie :}}
+\floatname{algorithm}{Algorithme}
+\algrenewcommand\algorithmicwhile{\textbf{tant que}}
+\algrenewcommand\algorithmicdo{\textbf{faire}}
+\algrenewcommand\algorithmicfor{\textbf{pour}}
+\algrenewcommand\algorithmicif{\textbf{si}}
+\algrenewcommand\algorithmicthen{\textbf{alors}}
+\algrenewcommand\algorithmicelse{\textbf{sinon}}
+\algrenewcommand\algorithmicend{\textbf{fin}}
+\setlist{itemsep=2pt,topsep=3pt}
+\setlength{\emergencystretch}{3em}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\textbf{L'Advanced Plane de PX4 dans GeneticWing}\\[2pt]
+\large Le modèle, ses incohérences, son portage en Python, la vectorisation\\ et les algorithmes génétiques}
+\author{Note de travail --- GeneticWing}
+\date{19 novembre 2026}
+
+\begin{document}
+\maketitle
+
+\begin{resume}[En une page]
+\begin{itemize}
+  \item \textbf{Le modèle.} L'Advanced Plane est l'avion à voilure fixe de la simulation Gazebo de PX4 : un fichier
+    \code{model.sdf} (XML) qui donne la masse, les inerties et une quarantaine de coefficients aérodynamiques
+    issus d'un calcul AVL, lus par le plugin \code{AdvancedLiftDrag} de Gazebo (section~\ref{sec:modele}).
+  \item \textbf{Ce qui cloche.} Gazebo simule fidèlement ce que dit le fichier, mais le fichier lui-même paraît
+    incohérent sur quatre points : le centre de poussée placé \SI{12}{cm} derrière le centre de gravité (marge
+    statique de 64\,\% au lieu de $\approx$\,9\,\%), une traînée de profondeur linéaire, des inerties recopiées d'un
+    autre modèle, une polaire optimiste. Rien de cela n'empêche de voler ; on garde le modèle exact
+    et on documente ces limites (section~\ref{sec:faux}).
+  \item \textbf{Le portage.} Gazebo n'est pas « remplacé » : on recalcule exactement les mêmes forces en Python,
+    sans moteur physique ni interface graphique. Le portage vient de WingJEPA (lui-même transcrit du C++ de
+    Fixed-Wing) ; il coïncide à $10^{-9}$ près avec un second portage écrit indépendamment
+    (section~\ref{sec:portage}).
+  \item \textbf{La vectorisation.} Au lieu de calculer un avion après l'autre, on calcule $N$ avions d'un coup
+    sur des tableaux. À $N=1000$ c'est environ 250 fois plus rapide par vol ; c'est ce qui rend une recherche
+    génétique en 6\,DOF possible (section~\ref{sec:vecto}).
+  \item \textbf{Les algorithmes génétiques.} La chaîne en utilise deux : le GA de Zohdi (10 gènes) pour régler la
+    loi réactive, et un GA à codage réel (16 gènes, dans l'espace latent) pour planifier. Le dataset du
+    teacher, lui, n'utilise pas de GA (section~\ref{sec:ga}).
+\end{itemize}
+\end{resume}
+
+\tableofcontents
+\newpage
+
+% =====================================================================================================
+\section{Le modèle Advanced Plane de PX4}\label{sec:modele}
+
+\subsection{D'où il vient}
+\begin{itemize}
+  \item \textbf{Fichier :} \code{models/advanced\_plane/model.sdf} du dépôt \code{PX4-gazebo-models}. Le SDF
+    (\emph{Simulation Description Format}) est du XML : il décrit les solides (\code{base\_link}, l'hélice, les
+    gouvernes), leurs articulations, et les \emph{plugins} qui calculent les forces.
+  \item \textbf{Deux plugins font la physique de l'avion :} \code{AdvancedLiftDrag} (forces et moments
+    aérodynamiques) et \code{MulticopterMotorModel} (l'hélice). Le moteur physique de Gazebo intègre ensuite
+    le mouvement du corps rigide.
+  \item \textbf{Origine des coefficients :} un calcul AVL (méthode des treillis de tourbillons) fait en 2022 par
+    Karthik Srivatsan pour Gazebo Classic (PR PX4-SITL\_gazebo-classic \#901), porté vers gz-sim en 2023 par
+    Frederik Markus. Le fichier AVL d'origine n'a jamais été publié.
+  \item \textbf{Forme des coefficients :} des balises XML, par exemple \code{<CLa>5.015</CLa>}. Pas de tables :
+    des dérivées linéaires, plus un raccord progressif vers une plaque plane au-delà du décrochage.
+\end{itemize}
+
+\subsection{Ce que le modèle calcule}
+\paragraph{État.} 16 variables : vitesses en axes avion $(u,v,w)$, vitesses de rotation $(p,q,r)$, angles
+d'Euler $(\phi,\theta,\psi)$, position (nord, est, hauteur), positions des gouvernes $(\delta_e,\delta_a,\delta_r)$
+et vitesse de l'hélice $\omega$.
+
+\paragraph{Air vu par l'aile.} Le plugin prend la vitesse de l'air \emph{au centre de poussée}
+$\mathbf r_{cp}=(x_{cp},0,0)$, pas au centre de gravité :
+\begin{equation}
+  \mathbf v_r = \mathbf v - \mathbf w_{\text{vent}} + \boldsymbol\omega\times\mathbf r_{cp},\qquad
+  \alpha=\operatorname{atan2}(w_r,u_r),\quad \beta=\operatorname{atan2}(v_r,u_r),\quad
+  V=\sqrt{u_r^2+w_r^2},\quad \bar q=\tfrac12\rho V^2 .
+\end{equation}
+Taux adimensionnels : $\hat p = pb/2V$, $\hat q = qc/2V$, $\hat r = rb/2V$.
+
+\paragraph{Coefficients.} Avec $\sigma(\alpha)\in[0,1]$ le raccord sigmoïde (0 avant le décrochage, 1 après ;
+raideur $M=15$, centré sur $\alpha_{\text{stall}}$) et $\delta_i$ les braquages (en degrés) :
+\begin{align}
+  C_L &= (1-\sigma)\,(C_{L0}+C_{L\alpha}\alpha) + \sigma\,2\sin^2\!\alpha\cos\alpha + \textstyle\sum_i C_{L,i}\,\delta_i\\
+  C_D &= (1-\sigma)\Big(C_{D0}+\frac{C_L^2}{\pi\,AR\,e}\Big) + \sigma\,C_{D,\text{plaque}}\frac{1-\cos 2\alpha}{2}
+        + \textstyle\sum_i C_{D,i}\,\delta_i\\
+  C_m &= C_{m0}+C_{m\alpha}\,\alpha + \textstyle\sum_i C_{m,i}\,\delta_i \quad(\text{au-delà de } \alpha_{\text{stall}} : C_m \text{ figé})\\
+  C_Y &= C_{Y\beta}\,\beta + \textstyle\sum_i C_{Y,i}\,\delta_i,\quad
+  C_l = C_{l\beta}\,\beta + \textstyle\sum_i C_{l,i}\,\delta_i,\quad
+  C_n = C_{n\beta}\,\beta + \textstyle\sum_i C_{n,i}\,\delta_i
+\end{align}
+\paragraph{Forces et moments.}
+\begin{align}
+  L &= \bar q S\,(C_L + C_{Lq}\hat q),\qquad D = \bar q S\,(C_D + C_{Dq}\hat q),\qquad
+  Y = \bar q S\,(C_Y + C_{Yp}\hat p + C_{Yr}\hat r)\\
+  \mathbf M &= \bar q S\begin{pmatrix} b\,(C_l + C_{lp}\hat p + C_{lr}\hat r)\\
+     c\,(C_m + C_{mq}\hat q)\\ b\,(C_n + C_{np}\hat p + C_{nr}\hat r)\end{pmatrix}
+     \;+\; \underbrace{\mathbf r_{cp}\times\mathbf F}_{\text{transport au centre de gravité}}
+\end{align}
+La portance et la traînée sont orientées dans le repère aérodynamique, puis tout est appliqué au corps.
+
+\paragraph{Hélice.} Poussée $T=k\,\omega^2$ avec $\omega$ qui suit la commande de gaz ($10 + 1590\times$gaz, en rad/s)
+avec un retard de 12,5 à \SI{25}{ms}. Traînée de rotor et couple de réaction en plus.
+
+\paragraph{Corps rigide.} Les équations de Newton--Euler classiques (Beard et McLain, ch.~3) :
+\begin{equation}
+  m(\dot{\mathbf v}+\boldsymbol\omega\times\mathbf v)=\mathbf F_{\text{aéro}}+\mathbf F_{\text{hélice}}+m\mathbf g,\qquad
+  \mathbf J\dot{\boldsymbol\omega}+\boldsymbol\omega\times\mathbf J\boldsymbol\omega=\mathbf M .
+\end{equation}
+
+\subsection{Les valeurs du fichier}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Masse, inertie & $m=\SI{1}{kg}$ ; $I_{xx}=0{,}1976$, $I_{yy}=0{,}1459$, $I_{zz}=0{,}1477$ kg\,m$^2$ \\
+Géométrie, air & $S=\SI{0.34}{m^2}$, $c=\SI{0.22}{m}$, $AR=6{,}5$ (envergure \SI{1.49}{m}), $e=0{,}97$,
+  $\rho=1{,}2041$, $x_{cp}=\SI{-0.12}{m}$ \\
+Portance, traînée & $C_{L0}=0{,}15188$, $C_{L\alpha}=5{,}015$, $C_{Lq}=7{,}9718$, $C_{D0}=0{,}029$, $C_{Dq}=0{,}05517$ \\
+Tangage & $C_{m0}=0{,}075$, $C_{m\alpha}=-0{,}46397$, $C_{mq}=-12{,}1401$ \\
+Latéral & $C_{Y\beta}=-0{,}25824$, $C_{Yp}=0{,}06586$, $C_{Yr}=0{,}23030$ \\
+Roulis & $C_{l\beta}=-0{,}03925$, $C_{lp}=-0{,}48741$, $C_{lr}=0{,}07817$ \\
+Lacet & $C_{n\beta}=0{,}10083$, $C_{np}=-0{,}04042$, $C_{nr}=-0{,}08995$ \\
+Décrochage & $\alpha_{\text{stall}}=\SI{0.3391}{rad}$ (19,4°), $M=15$, $C_{m\alpha,\text{stall}}=0$ \\
+Ailerons (par degré) & $C_L=-0{,}01194$, $C_D=-0{,}000059$, $C_l=\mp0{,}003331$, $C_m=0{,}001498$, $C_n=\mp0{,}000057$ \\
+Profondeur (par degré) & $C_L=0{,}010696$, $C_D=0{,}000274$, $C_m=-0{,}025798$ (articulation de sens $-1$) \\
+Dérive (par degré) & $C_Y=-0{,}003913$, $C_l=-0{,}000257$, $C_n=0{,}001613$ \\
+Hélice & $k=8{,}549\times10^{-6}$ N\,s$^2$ (\SI{21.9}{N} au maximum), à \SI{0.3}{m} devant le centre de gravité \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{Ce que ça donne en vol} (calculé, pas lu dans le fichier) : finesse maximale $\approx 14{,}5$ à
+\SI{8}{m/s} ; chute minimale \SI{0.55}{m/s} ; $C_L$ maximal équilibré 0,87 (décrochage vers \SI{7.4}{m/s}) ;
+spirale instable (l'écart double en 3 à 4\,s à \SI{8}{m/s}, en 8\,s à \SI{10}{m/s}).
+Le $C_L$ maximal n'est pas un coefficient du fichier : la courbe de portance culmine à 1,13 vers 15°, mais
+tenir cette incidence demande une profondeur qui pousse vers le bas, et il ne reste que 0,87 une fois
+l'avion équilibré.
+
+% =====================================================================================================
+\section{Pourquoi le fichier paraît incohérent}\label{sec:faux}
+
+\begin{attention}[Ce qui est sûr et ce qui ne l'est pas]
+Sûr : Gazebo simule exactement ce que dit le fichier, et nos deux portages Python aussi (section~\ref{sec:portage}).
+Probable seulement : que certaines valeurs du fichier soient des erreurs. Le fichier AVL d'origine manque pour le
+prouver. Ce sont donc des \emph{questions à poser}, pas des corrections à faire en silence.
+\end{attention}
+
+\subsection{Le centre de poussée compté deux fois (confiance : moyenne)}
+\begin{itemize}
+  \item AVL calcule les moments autour d'un point de référence $X_{\text{ref}}$ choisi par l'utilisateur. Le
+    plugin suppose que ce point est le centre de poussée \code{cp} du SDF, et transporte les moments au centre de
+    gravité en ajoutant $\mathbf r_{cp}\times\mathbf F$. C'est correct \emph{si} AVL a bien tourné autour de
+    \code{cp}.
+  \item Avec $X_{\text{ref}} = $ centre de gravité, les coefficients seuls donnent une marge statique normale :
+    \[ -\frac{C_{m\alpha}}{C_{L\alpha}} = \frac{0{,}464}{5{,}015} = 0{,}093\ \text{corde}\ (9\,\%). \]
+  \item Le transport ajoute $x_{cp}/c = 0{,}12/0{,}22 = 0{,}545$ corde : la marge totale devient \textbf{64\,\%}
+    (vérifié par le calcul et en simulation : $\partial C_m/\partial C_L = -0{,}64$).
+  \item \textbf{Indice que $X_{\text{ref}}$ était au centre de gravité :} le bras de levier de la profondeur que
+    donnent ses propres coefficients vaut $C_{m,\delta_e}/C_{L,\delta_e} = 0{,}025798/0{,}010696 = 2{,}41$ cordes
+    $= \SI{0.53}{m}$. Dans le SDF, la profondeur est à $x=\SI{-0.5}{m}$ du centre de gravité. Si $X_{\text{ref}}$
+    avait été à \SI{-0.12}{m}, ce bras serait d'environ \SI{0.38}{m}.
+  \item \textbf{Conséquence :} un avion très « lourd du nez » qui demande beaucoup de profondeur à cabrer :
+\end{itemize}
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+Vitesse (m/s) & 6 & 8 & 10 & 12 & 15 \\
+\midrule
+Profondeur d'équilibre, fichier tel quel & décroche & $-15{,}8^\circ$ & $-8{,}8^\circ$ & $-5{,}0^\circ$ & $-1{,}9^\circ$ \\
+Profondeur d'équilibre, sans le transport \code{cp} & décroche & $+0{,}7^\circ$ & $+1{,}8^\circ$ & $+2{,}3^\circ$ & $+2{,}8^\circ$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+\textbf{Pourquoi personne ne le voit dans PX4 :} l'avion y vole à \SI{15}{m/s} (vitesse de croisière par défaut),
+où il ne faut que 2° de profondeur, et l'intégrateur de l'autopilote absorbe l'écart. Nous, nous le faisons
+planer à 8--\SI{9}{m/s}, près du décrochage.
+
+\subsection{La traînée de profondeur linéaire (confiance : élevée)}
+Le plugin ajoute $C_{D,i}\,\delta_i$ : la traînée varie \emph{linéairement} avec le braquage. Une vraie gouverne
+traîne autant braquée vers le haut que vers le bas (effet pair, en $\delta^2$). Ici, braquer la profondeur
+pour cabrer \emph{réduit} la traînée : $-0{,}0043$ en $C_D$ à \SI{8}{m/s}, soit 8\,\% de la traînée totale. La
+finesse passe de 13,4 à 14,5 grâce à ce terme. C'est l'effet d'une dérivée AVL prise en un seul point, puis
+extrapolée à 16°.
+
+\subsection{Les inerties recopiées (confiance : élevée)}
+$I_{zz}=0{,}148 < I_{xx}=0{,}198$. Pour un avion presque plat, on attend $I_{zz}\approx I_{xx}+I_{yy}\approx0{,}34$.
+Les trois valeurs sont exactement celles du modèle \code{plane} générique de PX4 (un avion de \SI{1.5}{kg}),
+gardées quand la masse est passée à \SI{1}{kg}. Elles sont aussi 3 à 4 fois trop grandes pour une aile de
+\SI{1.5}{m} en mousse. Effet : roulis et roulis hollandais plus lents que sur un vrai avion de cette taille.
+
+\subsection{Une polaire optimiste (confiance : moyenne)}
+$e=0{,}97$ et $C_{D0}=0{,}029$ donnent une finesse de 13 à 14. Un avion en mousse de cette taille, à ce nombre de
+Reynolds ($\approx1{,}2\times10^5$), a plutôt une finesse de 8 à 10 et une chute minimale de 0,7 à \SI{1}{m/s}.
+AVL ne calcule pas la traînée de profil : $C_{D0}$ est une estimation.
+
+\subsection{Ce qu'on en fait}
+On garde le modèle \textbf{exact}, comme Gazebo le vole : c'est la référence que tout le monde peut reproduire.
+Les limites sont écrites dans le papier, et une étude de sensibilité pourra varier \code{cp}, la traînée de
+gouverne et les inerties.
+
+\subsection{Questions à poser}
+\begin{enumerate}
+  \item Le fichier AVL de l'\code{advanced\_plane} existe-t-il quelque part (géométrie, $X_{\text{ref}}$) ?
+  \item Le point de référence AVL était-il le centre de gravité ? Si oui, \code{<cp>} devrait-il valoir 0 ?
+  \item La traînée de gouverne linéaire (\code{CD\_ctrl}) est-elle voulue, ou un raccourci ?
+  \item D'où viennent les inerties (recopiées du modèle \code{plane} à \SI{1.5}{kg}) ?
+  \item Les coefficients sont-ils considérés valables à 8--\SI{10}{m/s}, loin de la croisière à \SI{15}{m/s} ?
+  \item Existe-t-il un vol de référence de l'\code{advanced\_plane} dans Gazebo (fichier \code{.ulg}) pour comparer ?
+\end{enumerate}
+
+% =====================================================================================================
+\section{De Gazebo à Python}\label{sec:portage}
+
+\subsection{Ce que « porter Gazebo » veut dire}
+Gazebo fait trois choses à chaque pas de temps :
+\begin{enumerate}
+  \item il lit l'état de chaque solide (position, vitesse, rotation) ;
+  \item il appelle les plugins, qui calculent des forces à partir de cet état : \code{AdvancedLiftDrag} applique
+    les formules de la section~\ref{sec:modele}, \code{MulticopterMotorModel} la poussée de l'hélice ;
+  \item son moteur physique intègre le mouvement sous ces forces.
+\end{enumerate}
+Le portage refait (2) et (3) en Python : les mêmes formules, avec les mêmes coefficients, puis une intégration
+Runge--Kutta d'ordre 4. Il n'y a ni rendu 3D, ni capteurs, ni communication avec PX4 : uniquement la
+dynamique de l'avion. C'est pour cela que c'est beaucoup plus rapide, et que des milliers d'avions peuvent voler
+en même temps.
+
+\subsection{La chaîne de portage}
+Le modèle a été réécrit trois fois, et une quatrième fois indépendamment, chaque version étant vérifiée contre
+la précédente :
+\begin{center}
+\begin{tikzpicture}[font=\small,node distance=0.55cm,
+  box/.style={draw,rounded corners=2pt,align=center,minimum height=1.05cm,text width=2.75cm,fill=white},
+  chk/.style={font=\scriptsize,align=center,text width=2.6cm}]
+  \node[box,fill=soft] (gz) {\textbf{Gazebo + PX4}\\SDF + plugins C++\\(gz-sim 8)};
+  \node[box,right=of gz] (cpp) {\textbf{Fixed-Wing}\\C++ \code{dynamics.h}};
+  \node[box,right=of cpp] (wj) {\textbf{WingJEPA}\\NumPy vectorisé};
+  \node[box,right=of wj,fill=soft] (gw) {\textbf{GeneticWing}\\\code{gzplane.py}\\+ \code{gzplant.py}};
+  \node[box,below=1.5cm of wj] (port) {\textbf{GeneticWing}\\\code{sixdof.py}\\(portage scalaire)};
+  \draw[-{Latex}] (gz) -- (cpp);
+  \draw[-{Latex}] (cpp) -- (wj);
+  \draw[-{Latex}] (wj) -- (gw);
+  \draw[-{Latex}] (gz.south) |- node[pos=0.75,below,chk]{relu directement\\dans le code gz-sim} (port.west);
+  \draw[{Latex}-{Latex},dashed] (port.east) -| node[pos=0.25,below,chk]{forces égales\\à $10^{-9}$} (gw.south);
+  \node[chk] at ($(gz.south)!0.5!(cpp.south)+(0.15,-0.4)$) {vol SITL\\d'identification};
+  \node[chk] at ($(cpp.south)!0.5!(wj.south)+(0,-0.3)$) {égal à $10^{-11}$};
+  \node[chk] at ($(wj.south)!0.5!(gw.south)+(0,-0.3)$) {égal à $10^{-15}$};
+\end{tikzpicture}
+\end{center}
+\begin{enumerate}
+  \item \textbf{Gazebo $\to$ C++} (dépôt Fixed-Wing, fichier \path{cpp/include/fixed_wing/dynamics.h}). Les
+    coefficients sont recopiés du SDF et les formules des plugins \code{AdvancedLiftDrag},
+    \code{MulticopterMotorModel} et \code{JointPositionController} transcrites ligne à ligne. Un vol d'identification dans le vrai PX4 SITL
+    (48\,s, état de Gazebo enregistré à \SI{250}{Hz}) a servi de contrôle : le modèle C++ prédit les
+    accélérations mesurées sans biais, à \SI{0.2}{m/s^2} et \SI{0.2}{rad/s^2} près.
+  \item \textbf{C++ $\to$ NumPy (WingJEPA, \code{wingjepa/sim/advanced\_plane.py}).} Les mêmes formules, écrites
+    sur des tableaux de $N$ avions. Un outil compare les deux sur 400 états tirés au hasard (dont 102 après le
+    décrochage et 200 avec du vent) : forces, moments et dérivées égaux à $10^{-11}$ près (refait le 19
+    novembre, en compilant le vrai C++).
+  \item \textbf{NumPy $\to$ GeneticWing (\code{gzplane.py}).} Copie du fichier de WingJEPA (commit e0357c6), avec
+    de petits changements d'interface. Égal à l'original à $10^{-15}$ près.
+  \item \textbf{Portage indépendant (\code{sixdof.py}).} Écrit avant, directement depuis le code de gz-sim, sans
+    passer par le C++. Ses forces et moments coïncident avec \code{gzplane.py} à $10^{-9}$ près sur 200 états
+    jusqu'à 58° d'incidence (test \code{tests/test\_gzplane.py}). Deux lectures indépendantes du même code
+    donnent donc les mêmes nombres.
+  \item \textbf{L'autopilote (\code{gzplant.py}).} Le pilote de GeneticWing (consignes $C_L$, inclinaison,
+    poussée $\to$ profondeur, ailerons, dérive), réécrit sous forme vectorisée et posé sur \code{gzplane.py}.
+\end{enumerate}
+
+\subsection{Ce qui diffère volontairement de Gazebo}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+ & Gazebo & Python \\
+\midrule
+Intégration & Euler semi-implicite (DART), pas de \SI{4}{ms}, quaternions & Runge--Kutta 4, pas de \SI{10}{ms},
+  angles d'Euler (singuliers à $\theta=\pm90^\circ$) \\
+Gouvernes & régulateur de position d'articulation, équivalent à un premier ordre de \SI{0.1}{s} & premier ordre de \SI{0.1}{s}, $\pm45^\circ$ \\
+Hélice & filtre discret, poussée lue sur l'articulation au pas précédent & retard continu \\
+Masse & quelques grammes de capteurs et le centre de gravité décalé de \SI{1.5}{mm} & ignorés \\
+Vent & uniforme (nul dans le monde par défaut) & thermiques et turbulence, lus au centre de gravité \\
+Pilote & PX4 complet : estimateur, TECS, boucles d'attitude, latences & l'autopilote de GeneticWing \\
+\bottomrule
+\end{tabularx}
+\end{center}
+Les deux dernières lignes sont voulues (on étudie le vol à voile, avec notre propre pilote). Ce qui peut faire
+diverger un vol de Python d'un vol de Gazebo, c'est surtout le pilote, puis l'intégration près du
+décrochage ou dans les manœuvres brutales.
+
+\subsection{Est-ce solide ?}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}Xll@{}}
+\toprule
+Ce qu'on affirme & Preuve & Confiance \\
+\midrule
+Les forces et moments sont ceux de Gazebo & code gz-sim relu, deux portages concordants, C++ = NumPy & élevée ($\approx$\,95\,\%) \\
+Le pilote vectorisé = le pilote scalaire & 400 états aléatoires, écart $4\times10^{-16}$ & élevée \\
+$N$ avions en lot = $N$ vols un par un & 4 vols dans un thermique, résultats identiques au bit près & élevée \\
+Un vent uniforme ne fait que déporter l'avion & dérive égale à $W t$ à $10^{-6}$ m près & élevée \\
+Le mouvement libre est celui de Gazebo & un seul vol SITL d'identification, près de la croisière & moyenne \\
+Un vol complet de GeneticWing reproduit PX4 + Gazebo & jamais comparé & non vérifié \\
+\bottomrule
+\end{tabularx}
+\end{center}
+Une relecture indépendante du code (un agent séparé) n'a trouvé aucune erreur dans la physique ni dans le pilote.
+Elle a trouvé un piège d'utilisation, corrigé depuis : la boucle fermée acceptait de faire voler l'avion Gazebo
+avec des commandes calculées pour le SB-XC (\SI{4.2}{kg}) ; elle refuse maintenant un avion qui n'est pas celui de
+la situation. Restent à ajouter aux tests : la comparaison automatique avec WingJEPA, et l'enchaînement
+« annuler un pas puis repartir » à travers le suiveur de trajectoire.
+
+\subsection{Quelqu'un l'a-t-il déjà fait ? Faut-il le publier ?}
+\begin{itemize}
+  \item \textbf{Personne n'a publié de portage du modèle exact}, d'après une recherche sur GitHub, arXiv, la
+    documentation et le forum PX4 (absence de preuve, pas preuve d'absence). Le seul outil Python proche est le
+    générateur de coefficients AVL de PX4, qui ne simule rien.
+  \item \textbf{Des simulateurs d'avion vectorisés existent}, mais pour d'autres avions : NeuralPlane (Cessna et
+    F-16 sur GPU), FALCON-S (effet de sol, Torch/Warp). Les environnements JSBSim (jsbgym), PyFlyt et PyFly
+    calculent un avion à la fois, avec leurs propres modèles.
+  \item \textbf{L'intérêt} est donc précis : le même avion que celui que les utilisateurs de PX4 font voler en
+    SITL, mais des milliers de fois plus vite. Une politique ou un réglage trouvé en Python peut ensuite être
+    testé dans PX4 + Gazebo sans changer d'avion. Utile pour l'apprentissage par renforcement, les recherches
+    génétiques, les études Monte-Carlo et l'identification.
+  \item \textbf{Ça vaut un petit dépôt public} (paquet pip, licence permissive compatible avec Apache-2.0 de
+    gz-sim), plutôt qu'un article seul. Pour être crédible, il lui faut :
+  \begin{enumerate}
+    \item une comparaison avec de vrais vols Gazebo, pas seulement avec la transcription C++ : séquences de
+      commandes en boucle ouverte et vols PX4 SITL, avec l'écart mesuré et ses causes ;
+    \item les versions figées (gz-sim, PX4-gazebo-models) et les écarts au plugin documentés ;
+    \item des tests avec des trajectoires de référence, une documentation qui relie chaque paramètre du SDF au
+      code, une mesure de vitesse face à Gazebo ;
+    \item idéalement, la lecture de n'importe quel SDF \code{AdvancedLiftDrag}, pas seulement cet avion, et une
+      interface Gymnasium vectorisée.
+  \end{enumerate}
+\end{itemize}
+
+% =====================================================================================================
+\section{La vectorisation, concrètement}\label{sec:vecto}
+
+\subsection{Le principe}
+Un pas de simulation, c'est quelques centaines d'opérations sur l'état d'un avion (sinus, produits, sommes).
+En Python, chaque opération coûte surtout son \emph{appel} (quelques microsecondes), pas son calcul.
+Pour un seul avion, on paie donc l'appel des centaines de fois pour presque rien calculer.
+
+\textbf{Vectoriser} consiste à ranger l'état de $N$ avions dans un tableau de $N$ lignes, et à écrire chaque formule
+une seule fois pour tout le tableau. Le coût de l'appel est payé une fois pour les $N$ avions, et le calcul
+lui-même passe dans du code compilé (NumPy) :
+\begin{lstlisting}[language=Python]
+# un avion à la fois : la boucle Python est refaite N fois
+for i in range(N):
+    alpha[i] = math.atan2(w[i], u[i])
+    CL[i] = CL0 + CLa * alpha[i]
+
+# vectorisé : une ligne pour les N avions (u, w sont des tableaux de taille N)
+alpha = np.arctan2(w, u)
+CL = CL0 + CLa * alpha
+\end{lstlisting}
+Les \code{if} de l'autopilote (protection d'incidence, anti-emballement de l'intégrateur) deviennent des
+\code{np.where(condition, valeur\_si\_vrai, valeur\_si\_faux)}, évalués pour chaque avion du tableau.
+Le modèle physique ne change pas : ce sont les mêmes équations, à $10^{-9}$ près.
+
+\subsection{Ce que ça donne}
+Mesures sur un cœur du PC de bureau, avion Gazebo et autopilote complet, dans un thermique météo, temps de calcul
+par minute de vol simulée :
+\begin{center}\small
+\begin{tabular}{lrr}
+\toprule
+Simulateur & Avions calculés ensemble & Temps par minute de vol \\
+\midrule
+Portage scalaire (\code{sixdof.py}) & 1 & \SI{43}{s} \\
+Gazebo vectorisé (\code{gzplant.py}) & 1 & \SI{66}{s} \\
+Gazebo vectorisé & 50 (une population de GA) & \SI{1.4}{s} \\
+Gazebo vectorisé & 1\,000 & \SI{0.17}{s} \\
+Gazebo vectorisé & 5\,000 & \SI{0.11}{s} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\begin{itemize}
+  \item Pour un vol seul, la version vectorisée est \emph{plus lente} (1,5 fois) : elle a été écrite pour des lots.
+  \item Le gain vient du regroupement : environ 250 fois plus rapide à 1\,000 avions, 400 fois à 5\,000.
+  \item Les avions d'un lot partagent le même air (le même champ de vent, évalué à la position de chacun) : on
+    groupe naturellement la population d'un GA dans une situation, ou plusieurs situations de même météo.
+  \item Passer en PyTorch servirait seulement à utiliser un GPU, pour un gain de plus. Ce n'est pas nécessaire
+    pour commencer.
+\end{itemize}
+
+\subsection{Pourquoi c'est important pour la chaîne}
+Un GA latent fait voler 3\,000 plans d'une minute par situation. Au rythme du portage scalaire, cela fait
+36 heures de calcul par situation : impossible pour un dataset. Au rythme vectorisé (\SI{0.11}{s} par minute de vol),
+c'est environ 5 minutes par situation sur le PC de bureau, et environ 4 fois moins sur les machines de calcul.
+L'option d'un « modèle réduit » (une masse ponctuelle enrichie, identifiée sur le 6\,DOF) n'est donc plus
+nécessaire : on peut chercher directement en 6\,DOF.
+
+% =====================================================================================================
+\section{Les algorithmes génétiques de la chaîne}\label{sec:ga}
+
+\subsection{Qui fait quoi}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}lllX@{}}
+\toprule
+Étape & Optimiseur & Gènes & Rôle \\
+\midrule
+Loi réactive & GA de Zohdi & 10 & régler une fois pour toutes les 10 paramètres de la loi (rayon d'orbite, vitesses, gains...) \\
+Teacher & \emph{pas de GA} : loi puis SLSQP & 87 & produire le dataset : la loi donne un vol, SLSQP l'améliore localement \\
+GA latent & GA à codage réel & 16 & planifier un vol dans l'espace latent du VAE de commandes \\
+\bottomrule
+\end{tabularx}
+\end{center}
+Le flow matching apprend ensuite à produire directement ce que trouve le GA latent (distillation).
+
+\subsection{Ce que tous minimisent : l'énergie}
+Pour un vol de durée $H$, avec $T$ la poussée, $V_a$ la vitesse air, $\eta=0{,}5$ le rendement de propulsion :
+\begin{equation}
+  J = \frac{1}{E_{\text{ref}}}\left[\;\int_0^H \frac{\max(T,0)\,V_a}{\eta}\,dt \;-\; \frac{m g}{\eta}\,
+  \Delta\!\left(z + \frac{V_a^2}{2g}\right)\right],
+  \qquad E_{\text{ref}} = \frac{W}{(L/D)_{\max}}\,V_{md}\,\frac{H}{\eta}.
+\end{equation}
+Le premier terme est l'énergie dépensée par le moteur. Le second est l'énergie gagnée (hauteur et vitesse), comptée au
+prix que le moteur aurait payé pour l'obtenir. $J=1$ : on a volé en palier au moteur. $J<0$ : on a gagné de
+l'énergie. Il n'y a aucun poids à régler.
+
+\paragraph{Contraintes.} 12 fonctions $h_j(t)$ normalisées, positives quand elles sont violées : poussée, freinage,
+$C_L$, vitesse, inclinaison, facteur de charge, rayon de virage, décrochage d'aile, ailerons, altitude, relief,
+zone de mission. Violation totale et note finale (règle de Deb, en un seul nombre) :
+\begin{equation}
+  \text{viol} = \sum_j\Big[\operatorname{moy}_t \max(h_j,0)^2 + \max_t \max(h_j,0)\Big],\qquad
+  f = \begin{cases} J & \text{si viol}=0\\ 1000+\text{viol} & \text{sinon.}\end{cases}
+\end{equation}
+Tout vol faisable bat donc tout vol infaisable, et les vols infaisables sont classés par violation.
+
+\subsection{Le GA latent (celui qui planifie)}
+\paragraph{Le gène et son décodage.} Un individu est $x\in[0,1]^{16}$. Il devient un vol en quatre étapes :
+\begin{enumerate}
+  \item $z = 3\,(2x-1) \in[-3,3]^{16}$ : un point de l'espace latent, à $\pm3$ écarts-types de l'a priori ;
+  \item le décodeur du VAE, conditionné par la situation $c$ (7 nombres : position du thermique devant et à
+    gauche, altitude, $w^*$, vent devant et à gauche, épaisseur de couche $z_i$), donne
+    $u = D(z,c) \in [0,1]^{61\times3}$ : 61 nœuds, un par seconde ;
+  \item mise à l'échelle des commandes à chaque nœud $k$ :
+    $C_{L,k}=0{,}99\cdot0{,}75\,C_{L\max}\,u$, $\ \phi_k=0{,}99\cdot38^\circ\,(2u-1)$, $\ T_k=0{,}99\cdot\SI{12}{N}\,u$ ;
+  \item vol simulé (masse ponctuelle, RK4, pas de \SI{0.4}{s}, commandes interpolées linéairement entre nœuds,
+    $C_L$ plafonné pour garder un facteur de charge $\le 2{,}08$), puis note $f$.
+\end{enumerate}
+
+\begin{algorithm}[h]
+\caption{GA latent (\code{RealGA}, population 50, budget 3\,000 vols)}\small
+\begin{algorithmic}[1]
+\Require situation $c$, décodeur $D$, budget $B=3000$
+\State $N\gets50$, $E\gets2$, $p_c\gets0{,}9$, $\eta_c\gets15$, $\eta_m\gets20$, $p_m\gets1/16$
+\State $P\gets$ 50 points tirés uniformément dans $[0,1]^{16}$ ; \quad $P_0\gets(0{,}5,\dots,0{,}5)$ \Comment{$z=0$, moyenne de l'a priori}
+\State $F\gets f(P)$ \Comment{50 vols}
+\While{budget restant $\ge 48$}
+  \For{$i=0,\dots,48$} \Comment{49 tournois binaires}
+    \State tirer $a,b\in\{0,\dots,49\}$ au hasard (avec remise) ; \quad $s_i\gets a$ si $F_a\le F_b$, sinon $b$
+  \EndFor
+  \For{$i=0,\dots,47$} \Comment{48 couples, UN enfant chacun}
+    \State $p_1\gets P_{s_i}$, $\ p_2\gets P_{s_{i-1}}$ \ (avec $s_{-1}=s_{48}$)
+    \If{$\mathcal U(0,1) < p_c$} \Comment{croisement SBX, gène par gène}
+      \For{chaque gène $g$}
+        \State $v\sim\mathcal U(0,1)$ ; \quad $\beta\gets(2v)^{1/16}$ si $v\le\frac12$, sinon $\big(2(1-v)\big)^{-1/16}$
+        \State $e_g\gets\frac12[(1+\beta)p_{1g}+(1-\beta)p_{2g}]$ ou, une fois sur deux, $\frac12[(1-\beta)p_{1g}+(1+\beta)p_{2g}]$
+      \EndFor
+    \Else \ $e\gets p_1$
+    \EndIf
+    \For{chaque gène $g$, avec probabilité $1/16$} \Comment{mutation polynomiale}
+      \State $v\sim\mathcal U(0,1)$ ; \quad $\delta\gets(2v)^{1/21}-1$ si $v<\frac12$, sinon $1-\big(2(1-v)\big)^{1/21}$ ; \quad $e_g\gets e_g+\delta$
+    \EndFor
+    \State $e\gets\operatorname{clip}(e,0,1)$
+  \EndFor
+  \State évaluer les 48 enfants \Comment{48 vols}
+  \State $P\gets\{$les 2 meilleurs de l'ancienne $P\}\cup\{$les 48 enfants$\}$ \Comment{les 48 autres anciens disparaissent}
+\EndWhile
+\Ensure le meilleur individu jamais évalué (archivé à chaque évaluation) : $50+61\times48=2978$ vols, 62 générations
+\end{algorithmic}
+\end{algorithm}
+
+\begin{center}
+\begin{tikzpicture}[font=\small,box/.style={draw,rounded corners=2pt,minimum height=0.8cm,align=center,fill=white}]
+  \node[box,fill=soft,minimum width=3.0cm] (pop) {Population\\50 individus};
+  \node[box,right=0.9cm of pop,minimum width=2.6cm] (tour) {49 tournois\\binaires};
+  \node[box,right=0.9cm of tour,minimum width=2.8cm] (cross) {48 croisements SBX\\+ mutation};
+  \node[box,right=0.9cm of cross,minimum width=2.4cm] (eval) {48 vols\\simulés};
+  \node[box,below=0.9cm of tour,minimum width=2.6cm] (elite) {2 meilleurs\\(élites)};
+  \node[box,fill=soft,below=0.9cm of eval,minimum width=2.4cm] (new) {Nouvelle\\population 50};
+  \draw[-{Latex}] (pop) -- (tour); \draw[-{Latex}] (tour) -- (cross); \draw[-{Latex}] (cross) -- (eval);
+  \draw[-{Latex}] (pop) |- (elite); \draw[-{Latex}] (elite) -- node[above]{2} (new); \draw[-{Latex}] (eval) -- node[right]{48} (new);
+  \draw[-{Latex},dashed] (new.south) -- ++(0,-0.4) -| node[pos=0.25,below]{génération suivante (62 en tout)} (pop.south);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Le GA de Zohdi (celui qui règle la loi)}
+\paragraph{Les 10 gènes} (dans $[0,1]$, mis à l'échelle) : rayon d'orbite 20--\SI{150}{m} ; vitesse d'orbite
+0,85--$1{,}5\,V_{md}$ ; vitesse de croisière 0,9--$1{,}8\,V_{md}$ ; gain d'orbite 0,5--4 ; gain de cap 0,3--2 ;
+plancher moteur $z_0-100$ à $z_0+\SI{20}{m}$ ; sens de rotation ($>0{,}5$ : antihoraire) ; décalage $d_x$, $d_y$
+de $\pm\SI{120}{m}$ autour du thermique ; altitude de sortie $z_0$ à $z_0+\SI{200}{m}$.
+\paragraph{La note} est la moyenne de $f$ sur 4 situations d'entraînement : un seul jeu de paramètres pour toutes.
+
+\begin{algorithm}[h]
+\caption{GA de Zohdi (\code{ZohdiGA}, population 40, 10 parents, budget 1\,200)}\small
+\begin{algorithmic}[1]
+\State $P\gets$ 40 points tirés uniformément dans $[0,1]^{10}$ ; \quad $F\gets f(P)$
+\While{budget restant $\ge 30$}
+  \State trier $P$ par $F$ croissant ; parents $\gets$ les 10 premiers (gardés avec leur note, sans réévaluation)
+  \State couples par rang : (1,2), (3,4), (5,6), (7,8), (9,10)
+  \For{chaque couple (mère $m$, père $p$)} \Comment{2 enfants par couple}
+    \State $\varphi,\psi\sim\mathcal U(0,1)^{10}$ (un tirage par gène)
+    \State $e_1\gets\varphi\odot m+(1-\varphi)\odot p$ ; \quad $e_2\gets\psi\odot m+(1-\psi)\odot p$
+  \EndFor
+  \State 20 immigrants tirés uniformément \Comment{seule source de nouveauté : pas de mutation}
+  \State évaluer les $10+20=30$ nouveaux ; \quad $P\gets$ 10 parents + 10 enfants + 20 immigrants
+\EndWhile
+\Ensure le meilleur jamais vu : $40+38\times30=1180$ évaluations, 39 générations
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Les deux GA côte à côte}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+ & GA latent (\code{RealGA}) & GA de Zohdi (\code{ZohdiGA}) \\
+\midrule
+Gènes & 16 (point latent) & 10 (paramètres de la loi) \\
+Population & 50 & 40 \\
+Sélection & tournois binaires sur toute la population & les 10 meilleurs (tri) \\
+Croisement & SBX, un enfant par couple, probabilité 0,9 & combinaison convexe aléatoire, 2 enfants par couple \\
+Mutation & polynomiale, 1 gène sur 16 en moyenne & aucune : 20 immigrants aléatoires à la place \\
+Remplacement & 2 élites + 48 enfants & 10 parents + 10 enfants + 20 immigrants \\
+Point de départ & un individu au centre de l'a priori & aucun \\
+Budget & 3\,000 vols par situation & 1\,200 évaluations (chacune = 4 vols) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Deux points à garder en tête}
+\begin{itemize}
+  \item \textbf{Marges différentes.} Les commandes du GA latent sont bornées aux marges du teacher ($C_L\le0{,}75\,C_{L\max}$,
+    38°, facteur de charge 2,1), mais le vol est noté avec les contraintes nominales ($0{,}9\,C_{L\max}$, 45°, 2,5).
+    Dans la chaîne 6\,DOF, il faudra un seul jeu de contraintes pour toutes les étapes.
+  \item \textbf{Pourquoi le GA de Zohdi ne planifie pas.} Avec 80\,\% d'immigrants aléatoires, il ne trouvait aucun vol
+    faisable sur les 87 gènes du teacher ; il marche bien sur 10 paramètres.
+\end{itemize}
+
+\end{document}

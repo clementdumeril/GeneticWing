@@ -177,6 +177,7 @@ def simulate_tracking(
             bank = bank_target
             passed_end = idx == last and (p[k] - reference.position[last]) @ end_tangent >= 0.0
             if passed_end or k == steps:
+                plant.undo_step()  # the segment ends at p[k]: the airframe must too, so the next one carries on
                 break
             p[k + 1], v[k + 1] = p_next, v_next
             continue

@@ -412,7 +412,8 @@ class LoopConfig:
         powered=True, thrust_max=MOTOR_THRUST, cl_max_fraction=0.9, bank_max_deg=40.0))
     inner_wing_protection: float | None = None  # with a strip wing: keep every section below this fraction of its stall
     # A geneticwing.sixdof.SixDofAirframe: fly the plans with the 6-DOF airframe and its autopilot instead of the
-    # point mass (the planners still plan with the point mass).
+    # point mass (the planners still plan with the point mass); or any object with make_plant(gains), such as
+    # geneticwing.gzplant.GazeboAirframe (the advanced_plane as Gazebo flies it, propeller and servos included).
     sixdof: object | None = None
     sixdof_gains: object | None = None
     # The path tracker for the 6-DOF airframe (None: geneticwing.sixdof.SIXDOF_TRACKER, softer lateral and speed loops
@@ -490,7 +491,14 @@ def fly_closed_loop(
     if config.sixdof is not None:
         from geneticwing.sixdof import AutopilotGains, SixDofPlant, sixdof_tracker
 
-        plant = SixDofPlant(config.sixdof, config.sixdof_gains or AutopilotGains())
+        if hasattr(config.sixdof, "make_plant"):  # e.g. geneticwing.gzplant.GazeboAirframe
+            plant = config.sixdof.make_plant(config.sixdof_gains)
+        else:
+            plant = SixDofPlant(config.sixdof, config.sixdof_gains or AutopilotGains())
+        # the tracker computes C_L and thrust for `ac`: the rigid body must be that aircraft
+        if abs(plant.af.mass - ac.mass) > 0.02 * ac.mass or abs(plant.af.area - ac.wing_area) > 0.02 * ac.wing_area:
+            raise ValueError(f"the 6-DOF airframe ({plant.af.name}: {plant.af.mass:.3g} kg, {plant.af.area:.3g} m^2) "
+                             f"is not the situation's aircraft ({ac.name}: {ac.mass:.3g} kg, {ac.wing_area:.3g} m^2)")
         tracker = config.sixdof_tracker or sixdof_tracker(config.tracker)
     t0, pieces, plans, seconds = 0.0, [], [], []
     while config.duration - t0 > 2.0 * config.dt:

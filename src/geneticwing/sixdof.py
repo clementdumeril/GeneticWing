@@ -112,6 +112,12 @@ class SixDofAirframe:
     CDde2: float = 0.0
     CDda2: float = 0.0
     CDdr2: float = 0.0
+    # linear terms the plugin has and the SB-XC estimate does not: elevator drag, aileron side force
+    CDde: float = 0.0
+    CYda: float = 0.0
+    # centre of pressure relative to the centre of gravity, body FRD (the plugin's <cp>, its FLU y and z flipped):
+    # the air velocity is taken there and the force applied there
+    cp: tuple[float, float, float] = (0.0, 0.0, 0.0)
     # stall model (plugin defaults except M)
     alpha_stall: float = 0.15  # rad
     M: float = 50.0  # 1/rad, sigmoid sharpness
@@ -150,7 +156,8 @@ class SixDofAirframe:
     def point_mass(self) -> Aircraft:
         """The point-mass aircraft with the same mass, area and polar."""
         return Aircraft(name=self.name + " (point mass)", mass=self.mass, wing_area=self.area, cd0=self.CD0,
-                        k=1.0 / (np.pi * self.aspect_ratio * self.oswald), cl_max=SBXC_APPROX.cl_max,
+                        k=1.0 / (np.pi * self.aspect_ratio * self.oswald),
+                        cl_max=float(trimmed_cl(self, np.linspace(0.0, self.alpha_cl_max, 400)).max()),
                         rho=self.rho, g=self.g)
 
 
@@ -245,6 +252,56 @@ def sbxc_estimated(static_margin: float = 0.10, dihedral_deg: float = 4.0, inert
     )
 
 
+# -- PX4 Advanced Plane --------------------------------------------------------------------------
+DEG = 180.0 / math.pi  # the plugin's control derivatives are per degree
+
+
+def advanced_plane() -> SixDofAirframe:
+    """PX4's ``advanced_plane`` exactly as its SDF gives it (PX4-gazebo-models, ``models/advanced_plane/model.sdf``).
+
+    Mass and inertia of ``base_link``; every ``AdvancedLiftDrag`` coefficient, including ``M = 15`` (the plugin
+    default, the SDF sets none), ``alpha_stall = 0.339`` and the centre of pressure 0.12 m behind the centre of
+    gravity. The SDF's ``CLa_stall`` and ``CDa_stall`` are read by nothing in the plugin, so not here either.
+
+    Control surfaces (``servo_0..3``, per degree times the joint's ``direction``) mapped onto the three inputs,
+    with this module's sign conventions (positive elevator noses down, positive aileron rolls right, positive
+    rudder yaws right):
+
+    * aileron ``da``: ``servo_0 = -da``, ``servo_1 = +da`` (the left and right ailerons); their lift, linear
+      drag and pitch cancel, as in the plugin;
+    * elevator ``de = -servo_2`` (direction -1 in the SDF), with its linear drag ``CD_ctrl``;
+    * rudder ``dr = servo_3``.
+
+    Joint limits +-0.78 rad on every surface. The motor model's ``motorConstant * maxRotVelocity^2`` would give
+    105 N of thrust; kept at 15 N here, a realistic figure for a 1 kg airframe (thrust is not exercised by gliding).
+    """
+    s0 = dict(CL=-0.011940, CD=-0.000059, CY=0.000171, Cell=-0.003331, Cem=0.001498, Cen=-0.000057)
+    s1 = dict(CL=-0.011940, CD=-0.000059, CY=-0.000171, Cell=0.003331, Cem=0.001498, Cen=0.000057)
+    s2 = dict(CL=0.010696, CD=0.000274, CY=0.0, Cell=0.0, Cem=-0.025798, Cen=0.0)  # direction -1
+    s3 = dict(CL=0.0, CD=0.0, CY=-0.003913, Cell=-0.000257, Cem=0.0, Cen=0.001613)
+
+    def aileron(c):  # d/d(da) of servo_0 * (-da) + servo_1 * (+da), per radian
+        return (-s0[c] + s1[c]) * DEG
+
+    def elevator(c):  # de = -servo_2, and the joint's direction is -1: the two signs cancel
+        return s2[c] * DEG
+
+    area, ar = 0.34, 6.5
+    return SixDofAirframe(
+        name="PX4 Advanced Plane", mass=1.0, jx=0.197563, jy=0.1458929, jz=0.1477, jxz=0.0,
+        area=area, span=math.sqrt(area * ar), mac=0.22, oswald=0.97,
+        CL0=0.15188, CLa=5.015, CLq=7.971792, CLde=elevator("CL"), CD0=0.029, CDq=0.055166,
+        Cem0=0.075, Cema=-0.463966, Cemq=-12.140140, Cemde=elevator("Cem"),
+        CYb=-0.258244, CYp=0.065861, CYr=0.230299, CYdr=s3["CY"] * DEG,
+        Cellb=-0.039250, Cellp=-0.487407, Cellr=0.078165, Cellda=aileron("Cell"), Celldr=s3["Cell"] * DEG,
+        Cenb=0.100826, Cenp=-0.040416, Cenr=-0.089947, Cenda=aileron("Cen"), Cendr=s3["Cen"] * DEG,
+        CDde=elevator("CD"), CYda=aileron("CY"), cp=(-0.12, 0.0, 0.0),
+        alpha_stall=0.3391428111, M=15.0, Cema_stall=0.0, rho=1.2041,
+        deflection_max=(0.78, 0.78, 0.78), thrust_max=15.0,
+        notes=dict(source="PX4-gazebo-models advanced_plane/model.sdf", motor_thrust_max_sdf=8.54858e-06 * 3500.0**2),
+    )
+
+
 def _blend_midpoint(cl0: float, cla: float, cl_max: float, m: float) -> float:
     """The plugin's ``alpha_stall`` is the MIDPOINT of its blend into the flat plate, where the lift is
     already half gone: placed at the linear curve's C_L max, the real maximum would fall near 0.8 instead
@@ -294,6 +351,8 @@ class AirData:
 def air_data(af: SixDofAirframe, x: np.ndarray, wind_ned: np.ndarray) -> AirData:
     rot = rotation(x[PHI], x[THETA], x[PSI])
     ur, vr, wr = x[U:W + 1] - rot.T @ wind_ned
+    if af.cp != (0.0, 0.0, 0.0):  # the plugin's air velocity at the centre of pressure: + omega x cp
+        ur, vr, wr = np.array([ur, vr, wr]) + np.cross(x[P:R + 1], af.cp)
     speed = math.sqrt(ur * ur + wr * wr)
     return AirData(speed, math.atan2(wr, ur), math.atan2(vr, ur), 0.5 * af.rho * speed * speed)
 
@@ -324,8 +383,8 @@ def aero_wrench(af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, wind_ne
     cd_fp = 2.0 / (1.0 + math.exp(af.CD_fp_k1 + af.CD_fp_k2 * max(af.aspect_ratio, 1.0 / af.aspect_ratio)))
     cd = ((1.0 - sigma) * (af.CD0 + cl * cl / (math.pi * af.aspect_ratio * af.oswald))
           + sigma * abs(cd_fp * (0.5 - 0.5 * math.cos(2.0 * alpha))))
-    cd += af.CDde2 * de * de + af.CDda2 * da * da + af.CDdr2 * dr * dr
-    cy = af.CYb * beta + af.CYdr * dr
+    cd += af.CDde2 * de * de + af.CDda2 * da * da + af.CDdr2 * dr * dr + af.CDde * de
+    cy = af.CYb * beta + af.CYdr * dr + af.CYda * da
 
     lift = qbar * af.area * (cl + af.CLq * q_hat)
     drag = qbar * af.area * (cd + af.CDq * q_hat)
@@ -345,6 +404,8 @@ def aero_wrench(af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, wind_ne
     # stability frame -> body: lift along (sin a, 0, -cos a), drag along (-cos a, 0, -sin a)
     force = np.array([lift * sa - drag * ca, side, -lift * ca - drag * sa])
     moment = qbar * af.area * np.array([af.span * cell, af.mac * cm, af.span * cen])
+    if af.cp != (0.0, 0.0, 0.0):  # the plugin's total torque: moment + cp x force
+        moment = moment + np.cross(af.cp, force)
     return force, moment, ad
 
 
@@ -414,6 +475,28 @@ def linearize(af: SixDofAirframe, x0: np.ndarray, u0: np.ndarray, eps: float = 1
     a = np.stack([(f(x0 + eps * e, u0) - f(x0 - eps * e, u0)) / (2 * eps) for e in np.eye(12)], axis=1)
     b = np.stack([(f(x0, u0 + eps * e) - f(x0, u0 - eps * e)) / (2 * eps) for e in np.eye(4)], axis=1)
     return a, b
+
+
+def pitch_terms(af: SixDofAirframe, alpha: float, q_hat: float = 0.0) -> tuple[float, float]:
+    """Pitching moment about the centre of gravity, linear in the elevator: ``C_m = a + b de``.
+
+    With the centre of pressure ``cp`` off the centre of gravity, the lift applied there adds
+    ``(x_cp / c) (C_L cos(alpha) + C_D sin(alpha))``, and the elevator's own lift ``CLde de`` with it."""
+    a = af.Cem0 + af.Cema * alpha + af.Cemq * q_hat
+    b = af.Cemde
+    if af.cp[0] != 0.0:
+        k = af.cp[0] / af.mac
+        a += k * (math.cos(alpha) * (af.CL0 + af.CLa * alpha + af.CLq * q_hat) + math.sin(alpha) * af.CD0)
+        b += k * math.cos(alpha) * af.CLde
+    return a, b
+
+
+def trimmed_cl(af: SixDofAirframe, alpha):
+    """The lift coefficient at ``alpha`` once the elevator holds it (static, no rates): the elevator's lift
+    (a tail download, usually) included. Its maximum is the C_L the airframe can really fly."""
+    alpha = np.atleast_1d(np.asarray(alpha, dtype=float))
+    de = np.array([-np.divide(*pitch_terms(af, a)) for a in alpha])
+    return af.static_cl(alpha) + af.CLde * de
 
 
 # -- autopilot -----------------------------------------------------------------------------------------
@@ -490,7 +573,7 @@ class SixDofPlant:
         speed = float(np.linalg.norm(v_air))
         psi = math.atan2(v_air[1], v_air[0])
         gamma = math.asin(np.clip(-v_air[2] / speed, -1.0, 1.0))
-        alpha = (cl - af.CL0) / af.CLa
+        alpha = self._alpha_for_cl(cl, 0.0)
         theta = gamma + alpha * math.cos(bank)
         x = np.zeros(15)
         x[PN:PD + 1] = p_ned
@@ -503,9 +586,23 @@ class SixDofPlant:
         self.x = x
         self.integral[:] = 0.0
 
+    def _pitch_terms(self, alpha: float, q_hat: float) -> tuple[float, float]:
+        return pitch_terms(self.af, alpha, q_hat)
+
     def _elevator_feedforward(self, alpha: float, q_hat: float) -> float:
+        a, b = self._pitch_terms(alpha, q_hat)
+        return -a / b
+
+    def _alpha_for_cl(self, cl: float, q_hat: float) -> float:
+        """The angle of attack giving ``cl`` once the elevator trims it (the elevator's lift included)."""
         af = self.af
-        return -(af.Cem0 + af.Cema * alpha + af.Cemq * q_hat) / af.Cemde
+
+        def total(alpha):
+            return af.CL0 + af.CLa * alpha + af.CLq * q_hat + af.CLde * self._elevator_feedforward(alpha, q_hat)
+
+        a0 = (cl - af.CL0) / af.CLa
+        slope = (total(a0 + 0.01) - total(a0)) / 0.01
+        return a0 + (cl - total(a0)) / slope
 
     # -- autopilot ----------------------------------------------------------------------------------
     def _surface_commands(self, x, cl_cmd, bank_cmd, wind_ned, dt):
@@ -525,19 +622,22 @@ class SixDofPlant:
         sa, ca = math.sin(ad.alpha), math.cos(ad.alpha)
         cl_meas = (force[0] * sa - force[2] * ca) / (qbar * af.area)
         self._cl = (cl_cmd, cl_meas)
-        alpha_free = (cl_cmd - af.CL0) / af.CLa + self.integral[0] / af.CLa
-        if not (alpha_free >= self.alpha_limit and cl_cmd > cl_meas):  # anti-windup at the alpha protection
-            self.integral[0] = np.clip(self.integral[0] + k.k_cl_i * (cl_cmd - cl_meas) * dt, -0.3, 0.3)
-        alpha_cmd = min((cl_cmd - af.CL0) / af.CLa + self.integral[0] / af.CLa, self.alpha_limit)  # alpha protection
-        err_a = alpha_cmd - ad.alpha
         # the pitch rate that keeps alpha constant: the flight path's curvature under the commanded lift
         # (in a level turn it is the turn's own pitch rate, omega sin(phi))
         q_ff = (qbar * af.area * cl_cmd / af.mass - af.g * math.cos(theta) * math.cos(phi)) / speed
+        q_hat_ff = q_ff * af.mac / (2 * speed)
+        alpha_trim = self._alpha_for_cl(cl_cmd, q_hat_ff)
+        alpha_free = alpha_trim + self.integral[0] / af.CLa
+        if not (alpha_free >= self.alpha_limit and cl_cmd > cl_meas):  # anti-windup at the alpha protection
+            self.integral[0] = np.clip(self.integral[0] + k.k_cl_i * (cl_cmd - cl_meas) * dt, -0.3, 0.3)
+        alpha_cmd = min(alpha_trim + self.integral[0] / af.CLa, self.alpha_limit)  # alpha protection
+        err_a = alpha_cmd - ad.alpha
         q_cmd = q_ff + k.k_alpha * err_a
         if ad.alpha > self.alpha_limit:  # the protection overrides the turn's feedforward
             q_cmd = min(q_cmd, 2.0 * k.k_alpha * (self.alpha_limit - ad.alpha))
-        de = (self._elevator_feedforward(alpha_cmd, q_ff * af.mac / (2 * speed))
-              + af.jy * k.k_q * (q_cmd - x[Q]) / (qbar * af.area * af.mac * af.Cemde))
+        _, control_power = self._pitch_terms(alpha_cmd, q_hat_ff)
+        de = (self._elevator_feedforward(alpha_cmd, q_hat_ff)
+              + af.jy * k.k_q * (q_cmd - x[Q]) / (qbar * af.area * af.mac * control_power))
         # roll
         err_phi = bank_cmd - phi
         self.integral[1] = np.clip(self.integral[1] + err_phi * dt, -0.2, 0.2)
@@ -568,6 +668,7 @@ class SixDofPlant:
         n = max(1, int(round(dt / self.substep)))
         h = dt / n
         acc0 = None
+        self._before = (self.x.copy(), self.integral.copy())
 
         def wind_ned_at(x, time):
             return enu_to_ned(wind(ned_to_enu(x[PN:PD + 1]), time))
@@ -593,6 +694,14 @@ class SixDofPlant:
                                  ("cl", self._cl[1])):
                     self.log[key].append(val)
         return self.position_enu(), self.velocity_enu(), ned_to_enu(acc0)
+
+    def undo_step(self) -> None:
+        """Take back the last :meth:`step`: the tracker ends a segment on the state BEFORE its last step (the point
+        mass drops that step's result), so the next segment's :meth:`begin` finds the airframe where it starts and
+        carries on, instead of rebuilding it from the point-mass commands (sideslip, rates and integrators lost)."""
+        self.x, self.integral = self._before
+        for v in self.log.values():
+            v.pop()
 
     def position_enu(self) -> np.ndarray:
         return ned_to_enu(self.x[PN:PD + 1])
