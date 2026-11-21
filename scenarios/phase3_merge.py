@@ -2,8 +2,8 @@
 
 Run: ``python scenarios/phase3_merge.py SHARD_DIR [MORE_DIRS_OR_FILES ...] --out dataset.npz``
 
-Every shard must come from the same tuned law (same ``theta``); instance ids
-must not repeat across shards.
+Every shard must come from the same tuned law (same ``theta``) and platform;
+instance ids must not repeat across shards.
 """
 
 from __future__ import annotations
@@ -30,6 +30,10 @@ def main() -> None:
     for f, d in zip(files, shards):
         if not np.allclose(d["theta"], theta):
             raise SystemExit(f"{f} was generated with a different law")
+    plat = str(shards[0]["platform"]) if "platform" in shards[0].files else "sbxc"
+    for f, d in zip(files, shards):
+        if (str(d["platform"]) if "platform" in d.files else "sbxc") != plat:
+            raise SystemExit(f"{f} was generated for another platform")
     keys = [k for k in shards[0].files if k.startswith(("rec_", "teacher_"))]
     merged = {}
     for k in keys:
@@ -39,7 +43,7 @@ def main() -> None:
     if len(np.unique(ids)) != len(ids):
         raise SystemExit("an instance appears in two shards")
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(args.out, theta=theta, **merged)
+    np.savez(args.out, theta=theta, platform=np.array(plat), **merged)
     split = merged["rec_split"]
     print(
         f"merged {len(files)} shards: {len(ids)} instances, {len(split)} solutions "

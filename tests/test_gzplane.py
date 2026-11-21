@@ -95,3 +95,53 @@ def test_closed_loop_refuses_a_plant_that_is_not_the_situations_aircraft():
     situation, _ = weather_family(600)
     with pytest.raises(ValueError, match="not the situation's aircraft"):
         fly_closed_loop(situation, situation.wind, None, None, LoopConfig(sixdof=GazeboAirframe()))
+
+
+def test_advanced_plane_platform_flows_through_the_families():
+    """The weather family flown with the Advanced Plane: its point mass, its propeller's thrust, its speeds;
+    the canonical frame (what the planners plan in) keeps them, and the SB-XC defaults are unchanged."""
+    from geneticwing.benchmarks import SBXC, canonical_scenario, platform, platform_for, weather_family
+
+    ap = platform("advanced_plane")
+    assert ap.aircraft == gazebo_airframe().point_mass()
+    assert ap.thrust_max == pytest.approx(gz.ADVANCED_PLANE["motor_constant"] * gz.ADVANCED_PLANE["omega_max"] ** 2)
+    assert ap.strip_wing is None and platform_for(ap.aircraft) is ap
+    situation, context = weather_family(600, ap)
+    canonical = canonical_scenario(context, ap)
+    for sc in (situation, canonical):
+        assert (sc.aircraft, sc.thrust_max, sc.airspeed, sc.airspeed_max) == (ap.aircraft, ap.thrust_max, 10.0, 20.0)
+    sbxc, _ = weather_family(600)
+    assert (sbxc.aircraft, sbxc.thrust_max, sbxc.airspeed, sbxc.airspeed_max) == (SBXC.aircraft, 15.0, 9.0, 25.0)
+    np.testing.assert_array_equal(context, weather_family(600)[1])  # same air, same context
+
+
+def test_command_planner_refuses_a_vae_trained_for_another_aircraft():
+    from geneticwing.benchmarks import SBXC, platform, weather_family
+    from geneticwing.closedloop import LatentPlanner
+
+    situation, _ = weather_family(600, platform("advanced_plane"))
+    planner = LatentPlanner(vae=None, cfg=SBXC.sim_config(True, dt=0.4, knots=61))
+    with pytest.raises(ValueError, match="trained for"):
+        planner._problem(situation)
+
+
+def test_a_flight_that_diverges_is_lost():
+    """A NaN state compares false with every limit: the closed loop must mark it lost, not feasible."""
+    from geneticwing.benchmarks import platform, weather_family
+    from geneticwing.closedloop import LoopConfig, Plan, exact_belief, fly_closed_loop
+
+    situation, _ = weather_family(600, platform("advanced_plane"))
+
+    def broken(scenario, rng, start=None):
+        from geneticwing.flatness import flat_state
+
+        t = np.linspace(0.0, 10.0, 51)
+        p = np.zeros((51, 3)) + np.array(scenario.start)
+        v = np.tile([0.0, scenario.airspeed, 0.0], (51, 1))
+        p = p + t[:, None] * v
+        v[25:] = np.nan
+        return Plan(flat_state(scenario.aircraft, t, p, v, np.zeros_like(v), scenario.wind(p, t)), 0.0, True)
+
+    flight = fly_closed_loop(situation, situation.wind, exact_belief(situation), broken,
+                             LoopConfig(duration=8.0, replan_every=None))
+    assert "diverged" in flight.violated and not flight.feasible

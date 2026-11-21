@@ -6,7 +6,8 @@ results. Each plan is then flown three ways, in the same air:
 * ``3dof``      the point mass and its tracker (attitude lag 0.3 s, bank rate 60 deg/s), as in the results;
 * ``3dof_soft`` the point mass with the 6-DOF's softer tracker gains (separates the guidance's share);
 * ``6dof``      the rigid-body SB-XC of :mod:`geneticwing.sixdof` (estimated derivatives), its autopilot taking
-                the same C_L, bank and thrust commands through elevator, ailerons and rudder.
+                the same C_L, bank and thrust commands through elevator, ailerons and rudder; with
+                ``--platform advanced_plane``, PX4's Advanced Plane as Gazebo flies it (:mod:`geneticwing.gzplant`).
 
 ``open``: one plan, flown 60 s; ``mpc``: replanned every 10 s from the state
 reached. The open-loop plan is the same for the three airframes (cached), so
@@ -40,11 +41,10 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np  # noqa: E402
 
-from geneticwing.benchmarks import weather_family  # noqa: E402
+from geneticwing.benchmarks import PLATFORMS, platform, weather_family  # noqa: E402
 from geneticwing.closedloop import LoopConfig, Plan, _select, exact_belief, fly_closed_loop, turbulent_air  # noqa: E402
 from geneticwing.policies import seed_theta, simulate_law  # noqa: E402
 from geneticwing.soaring import SoaringProblem  # noqa: E402
-from geneticwing.strip import sbxc_wing  # noqa: E402
 
 AIRFRAMES = ("3dof", "3dof_soft", "6dof")
 MODES = ("open", "mpc")
@@ -91,19 +91,18 @@ def _init_worker(cfg):
     if cfg.get("vae"):
         import torch
 
-        from geneticwing.aircraft import SBXC_APPROX
-        from geneticwing.benchmarks import MOTOR_THRUST
         from geneticwing.closedloop import DistilledPlanner, LatentPlanner, load_distilled
         from geneticwing.latent import ConditionalVAE, context_dim_of
-        from geneticwing.torchsim import SimConfig
 
         torch.set_num_threads(1)
         state = torch.load(cfg["vae"], map_location="cpu", weights_only=False)
         c = state["config"]
         vae = ConditionalVAE(c["dim"], context_dim_of(state), c["latent_dim"], 512, 3, c["beta"], device="cpu")
         vae.load(state)
-        sim = SimConfig(SBXC_APPROX, dt=0.4, knots=61, cl_limit=0.75, bank_max_deg=38.0, load_max=2.1,
-                        thrust_max=0.8 * MOTOR_THRUST)  # the teacher's margins
+        trained_for = state.get("platform", "sbxc")
+        if trained_for != cfg["platform"]:
+            raise SystemExit(f"{cfg['vae']} was trained for the {trained_for} platform, not {cfg['platform']}")
+        sim = platform(cfg["platform"]).sim_config(True, dt=0.4, knots=61)  # the teacher's margins
         _STATE["planners"]["ga"] = LatentPlanner(vae, sim, cfg["search_budget"])
         if cfg.get("flow"):
             _STATE["planners"]["fast"] = DistilledPlanner(vae, sim, load_distilled(cfg["flow"], c["latent_dim"]), 64)
@@ -112,19 +111,25 @@ def _init_worker(cfg):
 def _loop(cfg, airframe, mode):
     from geneticwing.sixdof import sbxc_estimated, sixdof_tracker
 
+    sbxc = cfg["platform"] == "sbxc"
     loop = LoopConfig(duration=cfg["duration"], replan_every=None if mode == "open" else cfg["replan_every"],
-                      inner_wing_protection=0.9)
+                      inner_wing_protection=0.9 if sbxc else None)
     if airframe == "3dof_soft":
         loop = replace(loop, tracker=sixdof_tracker(loop.tracker))
-    elif airframe == "6dof":
+    elif airframe == "6dof" and sbxc:
         loop = replace(loop, sixdof=sbxc_estimated(inertia_scale=cfg["inertia_scale"]))
+    elif airframe == "6dof":  # the Advanced Plane as Gazebo flies it: propeller, servos, PX4's aero model
+        from geneticwing.gzplant import GazeboAirframe
+
+        loop = replace(loop, sixdof=GazeboAirframe())
     return loop
 
 
 def run(job):
     instance, planner_name, mode = job
     cfg = _STATE["cfg"]
-    situation = replace(weather_family(instance)[0], strip_wing=sbxc_wing())
+    plat = platform(cfg["platform"])
+    situation = replace(weather_family(instance, plat)[0], strip_wing=plat.strip_wing)  # the SB-XC: strip wing on
     air = turbulent_air(situation, cfg["w20"], cfg["duration"], seed=instance)
     belief = exact_belief(situation)
     planner = FirstPlanCache(_STATE["planners"][planner_name], (instance, planner_name))
@@ -136,6 +141,10 @@ def run(job):
             flight = fly_closed_loop(situation, air, belief, planner, _loop(cfg, airframe, mode), rng)
         except Exception as exc:  # a flight that breaks the integrator counts as lost, and is reported
             rows.append(dict(instance=instance, planner=planner_name, mode=mode, airframe=airframe, error=repr(exc)))
+            continue
+        if "diverged" in flight.violated:  # the state blew up (NaN): lost, as a flight that raised
+            rows.append(dict(instance=instance, planner=planner_name, mode=mode, airframe=airframe,
+                             error="diverged: NaN state"))
             continue
         s = flight.state
         ref = flight.plans[0].reference
@@ -201,6 +210,8 @@ def main() -> None:
     parser.add_argument("--replan-every", type=float, default=10.0)
     parser.add_argument("--w20", type=float, default=0.0, help="Dryden turbulence, wind 20 ft above ground (m/s)")
     parser.add_argument("--inertia-scale", type=float, default=1.0, help="scales the estimated inertia (sensitivity)")
+    parser.add_argument("--platform", choices=PLATFORMS, default="sbxc",
+                        help="sbxc: the estimated SB-XC, strip wing on; advanced_plane: PX4's, flown as Gazebo flies it")
     parser.add_argument("--nlp-budget", type=int, default=6_000)
     parser.add_argument("--search-budget", type=int, default=3_000)
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
@@ -210,7 +221,7 @@ def main() -> None:
     cfg = dict(theta=str(args.theta) if args.theta else None, vae=str(args.vae) if args.vae else None,
                flow=str(args.flow) if args.flow else None, duration=args.duration, replan_every=args.replan_every,
                w20=args.w20, inertia_scale=args.inertia_scale, nlp_budget=args.nlp_budget,
-               search_budget=args.search_budget, airframes=args.airframes)
+               search_budget=args.search_budget, airframes=args.airframes, platform=args.platform)
     jobs = [(i, p, m) for p in args.planners for m in args.modes for i in range(args.first, args.first + args.count)]
     args.out.mkdir(parents=True, exist_ok=True)
     print(f"{len(jobs)} jobs x {len(args.airframes)} airframes on {args.workers} workers")
@@ -230,7 +241,8 @@ def main() -> None:
                     print(f"  {k + 1}/{len(jobs)} jobs, {time.perf_counter() - tic:.0f} s", flush=True)
     (args.out / "flights.json").write_text(json.dumps(rows, indent=1, default=float))
     text = summarize(rows)
-    header = (f"sixdof_compare: {args.count} weather-family situations from {args.first}, planners {args.planners}, "
+    header = (f"sixdof_compare ({args.platform}): {args.count} weather-family situations from {args.first}, "
+              f"planners {args.planners}, "
               f"w20 {args.w20} m/s, inertia x{args.inertia_scale}, {time.perf_counter() - tic:.0f} s\n")
     (args.out / "summary.txt").write_text(header + text + "\n")
     print(header + text)

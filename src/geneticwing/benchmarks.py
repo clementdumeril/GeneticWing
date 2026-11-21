@@ -4,24 +4,88 @@ Each factory takes an ``instance`` seed that randomizes the start (position
 and heading) around a fixed wind field, so methods are compared on the same
 set of instances.
 
-The airframe is the SB-XC sailplane fitted with a small motor (15 N): the
-Albatross framing, where soaring is measured by the onboard energy it saves.
+The airframe is a :class:`Platform`: by default the SB-XC sailplane fitted
+with a small motor (15 N), the Albatross framing, where soaring is measured by
+the onboard energy it saves; ``platform("advanced_plane")`` is the PX4
+Advanced Plane as Gazebo flies it (:mod:`geneticwing.gzplant`).
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 
-from geneticwing.aircraft import SBXC_APPROX
+from geneticwing.aircraft import SBXC_APPROX, Aircraft
 from geneticwing.soaring import GoalMission, LoiterMission, SoaringScenario
+from geneticwing.strip import StripWing, sbxc_wing
 from geneticwing.wind import RidgeLift, Thermal, UniformWind
 from geneticwing.wind.base import WindField
 from geneticwing.wind.thermal import EnvironmentSink, thermal_density
 
 MOTOR_THRUST = 15.0  # N, placeholder motor-glider conversion
 CRUISE_AIRSPEED = 9.0  # m/s, slightly above best L/D
+
+
+@dataclass(frozen=True)
+class Platform:
+    """The aircraft a family of situations is flown with: its point mass (what the planners plan with), its
+    motor, the airspeed the situations start at, the airspeed limit, and its span-resolved wing (the scripts'
+    ``--strip``; None: no strip model of this aircraft)."""
+
+    name: str
+    aircraft: Aircraft
+    thrust_max: float  # N
+    cruise_airspeed: float  # m/s
+    airspeed_max: float = 25.0  # m/s
+    strip_wing: StripWing | None = None
+
+    def scenario_fields(self) -> dict:
+        return dict(aircraft=self.aircraft, thrust_max=self.thrust_max, airspeed=self.cruise_airspeed,
+                    airspeed_max=self.airspeed_max)
+
+    def sim_config(self, margins: bool = True, **kwargs):
+        """The command simulator's :class:`~geneticwing.torchsim.SimConfig` for this platform; ``margins``: the
+        teacher's (``with_margins``), as the command VAE is trained."""
+        from geneticwing.torchsim import SimConfig
+
+        bounds = dict(cl_limit=0.75, bank_max_deg=38.0, load_max=2.1, thrust_max=0.8 * self.thrust_max) if margins \
+            else dict(thrust_max=self.thrust_max)
+        return SimConfig(self.aircraft, initial_airspeed=self.cruise_airspeed, **{**bounds, **kwargs})
+
+
+SBXC = Platform("sbxc", SBXC_APPROX, MOTOR_THRUST, CRUISE_AIRSPEED, strip_wing=sbxc_wing())
+PLATFORMS = ("sbxc", "advanced_plane")
+
+
+def platform(name: str) -> Platform:
+    """A platform by name (``PLATFORMS``)."""
+    if name == "sbxc":
+        return SBXC
+    if name == "advanced_plane":
+        from geneticwing.gzplant import advanced_plane_platform
+
+        return advanced_plane_platform()
+    raise ValueError(f"unknown platform {name!r}: one of {PLATFORMS}")
+
+
+def strip_wing_of(plat: Platform, strip: bool) -> StripWing | None:
+    """The platform's strip wing when ``strip`` (an error if it has none), else None."""
+    if strip and plat.strip_wing is None:
+        raise ValueError(f"the {plat.name} platform has no strip-wing model: run without --strip")
+    return plat.strip_wing if strip else None
+
+
+def platform_for(aircraft: Aircraft, default: Platform | None = None) -> Platform:
+    """The platform whose point mass is ``aircraft`` (a command simulator's or a scenario's aircraft); for any
+    other aircraft (a scaled variant), ``default`` flying it, else an error."""
+    for name in PLATFORMS:
+        p = platform(name)
+        if p.aircraft == aircraft:
+            return p
+    if default is not None:
+        return replace(default, aircraft=aircraft)
+    raise ValueError(f"no platform flies {aircraft.name!r}: one of {PLATFORMS}")
 
 
 def s1_single_thermal(instance: int = 0) -> SoaringScenario:
@@ -107,7 +171,7 @@ _CONTEXT_CENTER = np.array([0.0, 0.0, 250.0, 0.0, 0.0, 2.0, 0.0, 0.0])
 _CONTEXT_SCALE = np.array([200.0, 200.0, 70.0, 1.0, 1.0, 0.8, 4.0, 4.0])
 
 
-def s1_family(instance: int) -> tuple[SoaringScenario, np.ndarray]:
+def s1_family(instance: int, platform: Platform = SBXC) -> tuple[SoaringScenario, np.ndarray]:
     """Randomized single-thermal scenario and its normalized context vector.
 
     Thermal strength, wind (speed and direction, the thermal drifting with it)
@@ -123,15 +187,13 @@ def s1_family(instance: int) -> tuple[SoaringScenario, np.ndarray]:
     heading = rng.uniform(0.0, 360.0)
     scenario = SoaringScenario(
         name="S1 family",
-        aircraft=SBXC_APPROX,
         wind=UniformWind((wind[0], wind[1], 0.0)) + Thermal(center=(0.0, 0.0), w_star=w_star, drift=tuple(wind)),
         start=start,
         heading_deg=heading,
-        airspeed=CRUISE_AIRSPEED,
         horizon=60.0,
         mission=LoiterMission(center=(0.0, 0.0), radius=300.0),
-        thrust_max=MOTOR_THRUST,
         n_control=32,
+        **platform.scenario_fields(),
     )
     h = np.radians(heading)
     raw = np.array([start[0], start[1], start[2], np.sin(h), np.cos(h), w_star, wind[0], wind[1]])
@@ -160,7 +222,7 @@ def _norm(dim: int):
     return (_WEATHER_CENTER, _WEATHER_SCALE) if dim == WEATHER_CONTEXT_DIM else (_HEADING_CENTER, _HEADING_SCALE)
 
 
-def weather_family(instance: int) -> tuple[SoaringScenario, np.ndarray]:
+def weather_family(instance: int, platform: Platform = SBXC) -> tuple[SoaringScenario, np.ndarray]:
     """Randomized single-thermal scenario of the weather family and its normalized heading-frame context.
 
     As :func:`s1_family`, with real-weather ranges: w* 0.9-4.5 m/s, wind 0-8 m/s, z_i 600-2600 m, Allen's
@@ -177,15 +239,13 @@ def weather_family(instance: int) -> tuple[SoaringScenario, np.ndarray]:
     start = (float(distance * np.cos(bearing)), float(distance * np.sin(bearing)), float(z))
     scenario = SoaringScenario(
         name="weather family",
-        aircraft=SBXC_APPROX,
         wind=weather_air((0.0, 0.0), w_star, z_i, wind),
         start=start,
         heading_deg=float(rng.uniform(0.0, 360.0)),
-        airspeed=CRUISE_AIRSPEED,
         horizon=60.0,
         mission=LoiterMission(center=(0.0, 0.0), radius=300.0),
-        thrust_max=MOTOR_THRUST,
         n_control=32,
+        **platform.scenario_fields(),
     )
     return scenario, heading_frame_context(scenario, weather=True)
 
@@ -220,7 +280,7 @@ def heading_context_raw(context: np.ndarray) -> np.ndarray:
     return context * scale + center
 
 
-def canonical_scenario(context: np.ndarray, **overrides) -> SoaringScenario:
+def canonical_scenario(context: np.ndarray, platform: Platform = SBXC, **overrides) -> SoaringScenario:
     """The single-thermal situation seen from the aircraft: start at the origin, nose along +x.
 
     Built from the normalized heading-frame context alone (S1 family, or the weather family for a 7-term
@@ -236,15 +296,13 @@ def canonical_scenario(context: np.ndarray, **overrides) -> SoaringScenario:
                                                                     drift=(wind_ahead, wind_left))
     scenario = SoaringScenario(
         name="single thermal (canonical frame)",
-        aircraft=SBXC_APPROX,
         wind=wind,
         start=(0.0, 0.0, z),
         heading_deg=90.0,  # compass east = +x
-        airspeed=CRUISE_AIRSPEED,
         horizon=60.0,
         mission=LoiterMission(center=(ahead, left), radius=300.0),
-        thrust_max=MOTOR_THRUST,
         n_control=32,
+        **platform.scenario_fields(),
     )
     return replace(scenario, **overrides) if overrides else scenario
 

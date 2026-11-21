@@ -26,12 +26,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from geneticwing.aircraft import SBXC_APPROX
-from geneticwing.benchmarks import MOTOR_THRUST, canonical_scenario
+from geneticwing.benchmarks import canonical_scenario, platform, strip_wing_of
 from geneticwing.latent import ConditionalVAE
 from geneticwing.physvae import command_latent_search, fly, mirror_commands, teacher_commands
 from geneticwing.soaring import INFEASIBLE_OFFSET, SoaringProblem
-from geneticwing.strip import sbxc_wing
 from geneticwing.torchsim import SimConfig
 
 _VAE: ConditionalVAE | None = None
@@ -39,11 +37,8 @@ _CFG: dict = {}
 
 
 def _sim_config(args) -> SimConfig:
-    if args.get("margins"):
-        # The teacher's constraint margins (benchmarks.with_margins): same feasible set as the teacher.
-        return SimConfig(SBXC_APPROX, dt=args["dt"], knots=args["knots"], cl_limit=0.75,
-                         bank_max_deg=38.0, load_max=2.1, thrust_max=0.8 * MOTOR_THRUST)
-    return SimConfig(SBXC_APPROX, dt=args["dt"], knots=args["knots"])
+    # margins: the teacher's constraint margins (benchmarks.with_margins), same feasible set as the teacher
+    return platform(args.get("platform", "sbxc")).sim_config(bool(args.get("margins")), dt=args["dt"], knots=args["knots"])
 
 
 def _init_worker(state, cfg):
@@ -63,8 +58,9 @@ def _row(fitness, cost, seconds):
 def evaluate_instance(job):
     instance, context, teacher_units = job
     sim = _sim_config(_CFG)
-    overrides = {"strip_wing": sbxc_wing()} if _CFG.get("strip") else {}
-    pb = SoaringProblem(canonical_scenario(context, **overrides))
+    plat = platform(_CFG.get("platform", "sbxc"))
+    overrides = {"strip_wing": strip_wing_of(plat, True)} if _CFG.get("strip") else {}
+    pb = SoaringProblem(canonical_scenario(context, plat, **overrides))
     rng = np.random.default_rng(instance)
     out = {}
 
@@ -152,9 +148,9 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(args.threads)
     start = time.perf_counter()
-    sim = _sim_config({"dt": args.dt, "knots": args.knots, "margins": args.margins})
-
     d = np.load(args.data)
+    plat = str(d["platform"]) if "platform" in d.files else "sbxc"  # the dataset's aircraft
+    sim = _sim_config({"dt": args.dt, "knots": args.knots, "margins": args.margins, "platform": plat})
     train = d["rec_split"] == "train"
     if args.max_train is not None:
         kept = np.unique(d["rec_instance"][train])[: args.max_train]
@@ -175,7 +171,7 @@ def main() -> None:
           f"{len(test)} test situations, teacher test cost {np.mean([teacher[i] for i in test]):.2f}", flush=True)
 
     cfg = {"context_dim": contexts.shape[1], "width": args.width, "depth": args.depth, "dt": args.dt,
-           "knots": args.knots, "margins": args.margins, "strip": args.strip,
+           "knots": args.knots, "margins": args.margins, "strip": args.strip, "platform": plat,
            "search_budget": args.search_budget, "nlp_budget": args.nlp_budget}
     rows, report = {}, {"args": {k: str(v) for k, v in vars(args).items()}, "results": {}}
     for latent_dim in args.latent_dims:
@@ -189,7 +185,7 @@ def main() -> None:
         stage = summarize(results, teacher, f"physics d={latent_dim}{tags}")
         rows.update(stage)
         report["results"][latent_dim] = stage
-        torch.save(vae.state(), args.out / f"command_vae_d{latent_dim}.pt")
+        torch.save({**vae.state(), "platform": plat}, args.out / f"command_vae_d{latent_dim}.pt")
         print(format_rows(stage), flush=True)
 
     summary = (f"{len(test)} test situations, teacher mean cost {np.mean([teacher[i] for i in test]):.2f}\n\n"

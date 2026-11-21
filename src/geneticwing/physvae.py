@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from geneticwing.benchmarks import canonical_scenario, mirror
+from geneticwing.benchmarks import SBXC, canonical_scenario, mirror, platform_for
 from geneticwing.evolution import RealGA
 from geneticwing.flatness import flat_state
 from geneticwing.latent import ConditionalVAE, to_box, to_latent
@@ -70,7 +70,7 @@ def teacher_commands(genomes: np.ndarray, contexts: np.ndarray, cfg: SimConfig) 
     ac = cfg.aircraft
     out = np.empty((len(genomes), cfg.knots, 3))
     for i, (g, c) in enumerate(zip(genomes, contexts)):
-        pb = SoaringProblem(canonical_scenario(c))
+        pb = SoaringProblem(canonical_scenario(c, platform_for(ac, default=SBXC)))
         cp = pb.decode(g[None])[0]
         p, v, a = (pb.spline.evaluate(cp, pb.scenario.horizon, knot_t / pb.scenario.horizon, k) for k in range(3))
         s = flat_state(ac, knot_t, p, v, a, pb.scenario.wind(p, knot_t))
@@ -130,7 +130,7 @@ def command_latent_search(
     (``turn_radius_min``, ``strip_wing``). Returns ``(fitness, cost, feasible)``
     of the final trajectory.
     """
-    problem = SoaringProblem(canonical_scenario(context, **scenario_overrides))
+    problem = SoaringProblem(canonical_scenario(context, platform_for(cfg.aircraft, default=SBXC), **scenario_overrides))
     best, _, _ = command_latent_plan(vae, context, cfg, problem, budget, rng, seeds_z)
     fitness, cost, feasible = float(best.fitness[0]), float(best.cost[0]), bool(best.feasible[0])
     if nlp_budget:

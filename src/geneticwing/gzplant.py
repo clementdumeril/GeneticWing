@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 import numpy as np
 
@@ -43,7 +44,20 @@ class GazeboAirframe:
 
     def point_mass(self):
         """The point-mass aircraft to plan with (situations flown by this plant must use it)."""
-        return gazebo_airframe().point_mass()
+        return advanced_plane_platform().aircraft
+
+
+@lru_cache(maxsize=1)
+def advanced_plane_platform():
+    """The Advanced Plane as a :class:`~geneticwing.benchmarks.Platform`: the planners' point mass (mass, area and
+    polar of the SDF, C_L max of the trimmed aircraft), its propeller's static thrust (motor constant times the
+    maximum rotor speed squared, 21.9 N), situations starting at 10 m/s and limited to 20 m/s (PX4's default
+    FW_AIRSPD_MIN and FW_AIRSPD_MAX; best L/D is at 8.0 m/s, too close to the stall margin, 7.8 m/s at 0.9 C_L max)."""
+    from geneticwing.benchmarks import Platform
+
+    p = gz.ADVANCED_PLANE
+    return Platform("advanced_plane", gazebo_airframe().point_mass(), float(p["motor_constant"] * p["omega_max"] ** 2),
+                    cruise_airspeed=10.0, airspeed_max=20.0)
 
 
 # our da (rolls right) and dr (yaws right) are the opposite of gzplane's

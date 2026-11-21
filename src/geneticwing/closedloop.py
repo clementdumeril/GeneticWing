@@ -37,8 +37,8 @@ from dataclasses import dataclass, field, fields, replace
 
 import numpy as np
 
-from geneticwing.benchmarks import (MOTOR_THRUST, WEATHER_CONTEXT_DIM, canonical_scenario, heading_frame_context,
-                                    with_margins)
+from geneticwing.benchmarks import (MOTOR_THRUST, SBXC, WEATHER_CONTEXT_DIM, canonical_scenario, heading_frame_context,
+                                    platform_for, with_margins)
 from geneticwing.flatness import FlatState, flat_state
 from geneticwing.planning.local import solve_local
 from geneticwing.policies import law_seeds, seed_theta, simulate_law
@@ -267,18 +267,22 @@ class _CommandPlanner:
         return getattr(self.vae, "context_dim", 6) == WEATHER_CONTEXT_DIM
 
     def _problem(self, scenario: SoaringScenario):
+        if self.cfg.aircraft != scenario.aircraft:
+            raise ValueError(f"the command VAE was trained for {self.cfg.aircraft.name!r}, the situation flies "
+                             f"{scenario.aircraft.name!r}")
+        platform = platform_for(scenario.aircraft, default=SBXC)
         if self.weather:  # the situation's thermal is taken with Allen's profile, at its own z_i
             context = heading_frame_context(scenario, weather=True)
             cfg = replace(self.cfg, initial_airspeed=scenario.airspeed)
-            canonical = canonical_scenario(context, airspeed=scenario.airspeed, strip_wing=scenario.strip_wing,
-                                           aircraft=scenario.aircraft, horizon=scenario.horizon)
+            canonical = canonical_scenario(context, platform, airspeed=scenario.airspeed,
+                                           strip_wing=scenario.strip_wing, horizon=scenario.horizon)
             if self.cl_margin is not None:
                 canonical = replace(canonical, cl_margin=self.cl_margin)
             return context, cfg, SoaringProblem(canonical)
         context = heading_frame_context(scenario)
         cfg = replace(self.cfg, initial_airspeed=scenario.airspeed)
-        canonical = canonical_scenario(context, airspeed=scenario.airspeed, strip_wing=scenario.strip_wing,
-                                       aircraft=scenario.aircraft, horizon=scenario.horizon)
+        canonical = canonical_scenario(context, platform, airspeed=scenario.airspeed, strip_wing=scenario.strip_wing,
+                                       horizon=scenario.horizon)
         if self.use_z_i:
             from geneticwing.torchsim import canonical_wind
 
@@ -408,8 +412,9 @@ class LoopConfig:
     replan_every: float | None = 10.0  # s; None = plan once and fly it (open loop)
     dt: float = 0.02  # s, tracker step
     # The autopilot: motor, angle-of-attack protection at the nominal C_L margin, bank kept under the 45 deg limit.
+    # Its thrust_max None: the situation's motor (a motorless climb, flown unpowered, keeps the SB-XC's 15 N).
     tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(
-        powered=True, thrust_max=MOTOR_THRUST, cl_max_fraction=0.9, bank_max_deg=40.0))
+        powered=True, thrust_max=None, cl_max_fraction=0.9, bank_max_deg=40.0))
     inner_wing_protection: float | None = None  # with a strip wing: keep every section below this fraction of its stall
     # A geneticwing.sixdof.SixDofAirframe: fly the plans with the 6-DOF airframe and its autopilot instead of the
     # point mass (the planners still plan with the point mass); or any object with make_plant(gains), such as
@@ -428,7 +433,7 @@ class Flight:
     stalled: bool  # the C_L or a wing section beyond its stall limit at some point
     plans: list[Plan]
     plan_seconds: list[float]
-    violated: list[str]  # constraints exceeded by more than FLIGHT_TOLERANCE
+    violated: list[str]  # constraints exceeded by more than FLIGHT_TOLERANCE, and "diverged" for a NaN state
     sixdof: dict | None = None  # 6-DOF flights: angle of attack, sideslip, roll rate, surface use
 
     @property
@@ -473,7 +478,10 @@ def fly_closed_loop(
     """
     rng = np.random.default_rng(0) if rng is None else rng
     ac = situation.aircraft
-    thrust_max = config.tracker.thrust_max if config.tracker.thrust_max is not None else ac.max_thrust
+    if config.tracker.thrust_max is None:
+        motor = situation.thrust_max if situation.thrust_max > 0.0 else MOTOR_THRUST
+        config = replace(config, tracker=replace(config.tracker, thrust_max=motor))
+    thrust_max = config.tracker.thrust_max
     p = np.asarray(situation.start, dtype=float)
     h = np.radians(situation.heading_deg)
     v = situation.airspeed * np.array([np.sin(h), np.cos(h), 0.0]) + air(p, 0.0)
@@ -536,5 +544,9 @@ def fly_closed_loop(
     ev = problem.score(state)
     hinges = problem.hinges(state)
     violated = [name for name in SoaringProblem.CONSTRAINTS if np.max(hinges[name]) > FLIGHT_TOLERANCE]
+    # NaN compares false with every limit: a flight whose state blew up would pass them all, so it is lost
+    if not (all(np.all(np.isfinite(x)) for x in (state.position, state.velocity, state.acceleration))
+            and np.isfinite(ev.cost[0])):
+        violated.append("diverged")
     return Flight(state, ev, bool(stall_flags(problem, state)[0]), plans, seconds, violated,
                   None if plant is None else plant.summary())

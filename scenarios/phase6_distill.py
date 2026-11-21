@@ -41,24 +41,26 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from geneticwing.aircraft import SBXC_APPROX  # noqa: E402
-from geneticwing.benchmarks import MOTOR_THRUST, canonical_scenario  # noqa: E402
+from geneticwing.benchmarks import Platform, canonical_scenario, platform  # noqa: E402
 from geneticwing.closedloop import state_features  # noqa: E402
 from geneticwing.evolution import RealGA  # noqa: E402
 from geneticwing.latent import ConditionalVAE, context_dim_of, to_latent  # noqa: E402
 from geneticwing.physvae import fly  # noqa: E402
 from geneticwing.soaring import INFEASIBLE_OFFSET, SoaringProblem  # noqa: E402
-from geneticwing.strip import sbxc_wing  # noqa: E402
 from geneticwing.student import FlowMatchingStudent  # noqa: E402
 from geneticwing.torchsim import SimConfig  # noqa: E402
 
 _W: dict = {}
 
 
-def _sim() -> SimConfig:
+def _platform(vae_state) -> Platform:
+    """The aircraft the command VAE was trained for (saved by phase3_physics; older files: the SB-XC)."""
+    return platform(vae_state.get("platform", "sbxc"))
+
+
+def _sim(plat: Platform) -> SimConfig:
     # The teacher's margins, as phase3_physics --margins.
-    return SimConfig(SBXC_APPROX, dt=0.4, knots=61, cl_limit=0.75, bank_max_deg=38.0, load_max=2.1,
-                     thrust_max=0.8 * MOTOR_THRUST)
+    return plat.sim_config(True, dt=0.4, knots=61)
 
 
 def _init_worker(vae_state, flow_state, cfg):
@@ -70,11 +72,13 @@ def _init_worker(vae_state, flow_state, cfg):
     if flow_state is not None:
         flow = FlowMatchingStudent.from_state(flow_state, c["latent_dim"], flow_state.get("context_dim", 6),
                                               cfg["flow_width"], cfg["flow_depth"])
-    _W.update(vae=vae, flow=flow, cfg=cfg, sim=_sim())
+    plat = _platform(vae_state)
+    _W.update(vae=vae, flow=flow, cfg=cfg, sim=_sim(plat), platform=plat)
 
 
 def _problem(context):
-    return SoaringProblem(canonical_scenario(context, strip_wing=sbxc_wing()))
+    plat = _W["platform"]  # its strip wing when it has one (the SB-XC), as the weather chain is scored
+    return SoaringProblem(canonical_scenario(context, plat, strip_wing=plat.strip_wing))
 
 
 def _fly_box(x_box, context, problem):
@@ -94,7 +98,7 @@ def _condition(context):
     """The generator's input: the context, and the level-flight state when it was distilled in flight too."""
     if _W["flow"].context_dim == len(context):
         return context
-    return np.concatenate([context, state_features(canonical_scenario(context), None)])
+    return np.concatenate([context, state_features(canonical_scenario(context, _W["platform"]), None)])
 
 
 def _row(ev, k, seconds):
@@ -204,7 +208,7 @@ def main() -> None:
     contexts = np.array([first[("train", int(i))] for i in done])
     targets, conditions = xs[feasible], contexts[feasible]
     if args.inflight:  # DAgger: the states met in flight, with the aircraft's state in the condition
-        level = np.array([state_features(canonical_scenario(c), None) for c in conditions])
+        level = np.array([state_features(canonical_scenario(c, _platform(vae_state)), None) for c in conditions])
         conditions = np.hstack([conditions, level])
         for path in args.inflight:
             if not path.exists():  # a collection run whose flights planned no climb writes no file
