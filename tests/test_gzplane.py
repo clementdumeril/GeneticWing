@@ -145,3 +145,39 @@ def test_a_flight_that_diverges_is_lost():
     flight = fly_closed_loop(situation, situation.wind, exact_belief(situation), broken,
                              LoopConfig(duration=8.0, replan_every=None))
     assert "diverged" in flight.violated and not flight.feasible
+
+
+def test_sixdof_flights_are_judged_on_the_airframes_angle_of_attack():
+    """The point mass stalls at its trimmed C_L max; the 6-DOF wing at its lift curve's maximum. A 6-DOF flight
+    at C_L 0.84 but 10 deg of angle of attack keeps its margin; at 12 deg it eats it; past 15.5 deg it stalls."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from geneticwing.benchmarks import platform, weather_family
+    from geneticwing.closedloop import FLIGHT_TOLERANCE, airframe_envelope
+    from geneticwing.flatness import flat_state
+    from geneticwing.soaring import SoaringProblem
+
+    situation, _ = weather_family(600, platform("advanced_plane"))
+    problem = SoaringProblem(situation)
+    t = np.linspace(0.0, 1.0, 3)
+    p = np.array(situation.start) + t[:, None] * np.array([0.0, 8.0, 0.0])
+    v = np.tile([0.0, 8.0, 0.0], (3, 1))
+    state = flat_state(situation.aircraft, t[None], p[None], v[None], np.zeros_like(v)[None], situation.wind(p, t)[None])
+    state = replace(state, cl=np.full((1, 3), 0.84))  # beyond 0.9 C_L max of the point mass
+    assert np.max(problem.hinges(state)["cl"]) > FLIGHT_TOLERANCE
+    af = gazebo_airframe()
+    bank_max = np.radians(situation.bank_max_deg)
+
+    def judge(alpha_deg, phi):
+        plant = SimpleNamespace(af=af, log={"alpha": [np.radians(alpha_deg)] * 2, "phi": [phi] * 2})
+        hinges, stalled, angles = airframe_envelope(plant, problem, state, problem.hinges(state))
+        return np.max(hinges["cl"]), np.max(hinges["bank"]), stalled, angles
+
+    cl, bank, stalled, angles = judge(10.0, 0.5 * bank_max)
+    assert cl <= 0.0 and bank <= 0.0 and not stalled
+    assert angles["alpha_margin_deg"] == pytest.approx(11.4, abs=0.2)
+    assert angles["alpha_stall_deg"] == pytest.approx(np.degrees(af.alpha_cl_max))
+    cl, bank, stalled, _ = judge(12.0, 1.1 * bank_max)
+    assert cl > FLIGHT_TOLERANCE and bank > FLIGHT_TOLERANCE and not stalled
+    assert judge(16.0, 0.0)[2]

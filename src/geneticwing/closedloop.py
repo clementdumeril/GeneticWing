@@ -13,7 +13,8 @@ of :mod:`geneticwing.simulation` flies that plan in the real air (attitude lag,
 bank-rate limit, motor), its attitude carried over from one segment to the
 next. The whole flight is then scored like a plan, in the real air under the
 nominal constraints, and :func:`stall_flags` says whether it actually stalled
-(beyond the margins the scores use).
+(beyond the margins the scores use). A 6-DOF flight's C_L margin, bank and
+stall are read on the airframe itself (:func:`airframe_envelope`).
 
 Replanning only helps if it costs nothing when the belief is right, so every
 plan aims at the energy at the end of the flight (a shrinking horizon: a plan
@@ -430,11 +431,11 @@ class LoopConfig:
 class Flight:
     state: FlatState  # (1, N) samples, world frame, real air
     evaluation: Evaluation  # real air, nominal constraints, normalized by the flight's duration
-    stalled: bool  # the C_L or a wing section beyond its stall limit at some point
+    stalled: bool  # the C_L (6-DOF: the angle of attack) or a wing section beyond its stall limit at some point
     plans: list[Plan]
     plan_seconds: list[float]
     violated: list[str]  # constraints exceeded by more than FLIGHT_TOLERANCE, and "diverged" for a NaN state
-    sixdof: dict | None = None  # 6-DOF flights: angle of attack, sideslip, roll rate, surface use
+    sixdof: dict | None = None  # 6-DOF flights: angle of attack (and its margin and stall angles), sideslip, roll rate, surfaces
 
     @property
     def feasible(self) -> bool:
@@ -454,6 +455,37 @@ def stall_flags(problem: SoaringProblem, state: FlatState) -> np.ndarray:
         loads = turn_loads(sc.strip_wing, ac, state.airspeed, state.bank, state.cl)
         stalled |= np.max(loads.cl_max_local, axis=-1) > sc.strip_wing.local_cl_max
     return stalled
+
+
+def airframe_envelope(plant, problem: SoaringProblem, state: FlatState, hinges: dict) -> tuple[dict, bool, dict]:
+    """A 6-DOF flight's C_L margin, bank and stall, read on the airframe itself rather than on the point mass.
+
+    The point mass stalls at its trimmed C_L max (0.87 for the Advanced Plane, the tail's download included); the
+    6-DOF wing reaches higher C_L transiently (pitch rate, a thermal's edge raising the angle of attack) and stalls
+    at the angle of its lift curve's maximum. So ``cl`` becomes the angle of attack beyond the one where the lift
+    curve reaches the scenario's fraction (``cl_margin``) of its maximum, the same 10 % margin on the airframe's
+    own curve; ``bank`` the roll angle the autopilot flies; and the flight stalls when the angle of attack passes
+    the maximum's (a strip wing's sections are still checked on the point-mass loads). Returns the new hinges,
+    the stall flag and the angles used (degrees).
+    """
+    af, sc = plant.af, problem.scenario
+    n = state.t.shape[-1]
+
+    def logged(key):  # one sample per tracker step, at the step's start; the last sample repeats the one before
+        x = np.asarray(plant.log[key], dtype=float).reshape(len(plant.log[key]), -1)[:, 0]
+        return np.concatenate([x, np.full(n - x.size, x[-1] if x.size else np.nan)])[None]
+
+    alpha, phi = logged("alpha"), logged("phi")
+    peak = af.alpha_cl_max
+    curve = np.linspace(0.0, peak, 2001)
+    alpha_margin = float(curve[np.searchsorted(af.static_cl(curve), sc.cl_margin * float(af.static_cl(peak)))])
+    bank_max = np.radians(sc.bank_max_deg)
+    hinges = {**hinges, "cl": (alpha - alpha_margin) / alpha_margin, "bank": (np.abs(phi) - bank_max) / bank_max}
+    stalled = bool(np.max(alpha) > peak)
+    if sc.strip_wing is not None:
+        loads = turn_loads(sc.strip_wing, sc.aircraft, state.airspeed, state.bank, state.cl)
+        stalled |= bool(np.max(loads.cl_max_local) > sc.strip_wing.local_cl_max)
+    return hinges, stalled, dict(alpha_margin_deg=float(np.degrees(alpha_margin)), alpha_stall_deg=float(np.degrees(peak)))
 
 
 def fly_closed_loop(
@@ -543,10 +575,13 @@ def fly_closed_loop(
     problem = SoaringProblem(replace(situation, wind=air, horizon=float(t[-1])))
     ev = problem.score(state)
     hinges = problem.hinges(state)
+    stalled, sixdof = bool(stall_flags(problem, state)[0]), None
+    if plant is not None:  # C_L margin, bank and stall on the airframe's own angle of attack and roll
+        hinges, stalled, angles = airframe_envelope(plant, problem, state, hinges)
+        sixdof = {**plant.summary(), **angles}
     violated = [name for name in SoaringProblem.CONSTRAINTS if np.max(hinges[name]) > FLIGHT_TOLERANCE]
     # NaN compares false with every limit: a flight whose state blew up would pass them all, so it is lost
     if not (all(np.all(np.isfinite(x)) for x in (state.position, state.velocity, state.acceleration))
             and np.isfinite(ev.cost[0])):
         violated.append("diverged")
-    return Flight(state, ev, bool(stall_flags(problem, state)[0]), plans, seconds, violated,
-                  None if plant is None else plant.summary())
+    return Flight(state, ev, stalled, plans, seconds, violated, sixdof)
