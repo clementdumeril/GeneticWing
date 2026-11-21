@@ -114,3 +114,8 @@ TIME_WEATHER_STEP="08:00:00"
 # rigid-body SB-XC (scenarios/sixdof_compare.py). A 6-DOF minute costs about 15 s of one core.
 SIXDOF_COUNT=80
 TIME_SIXDOF="08:00:00"
+
+# --- Advanced Plane chain (bash slurm/advanced_plane_chain.sh) ---------------------------
+# The weather chain on PX4's Advanced Plane, same sizes. The law is tuned on one serial core: 20 min on the
+# desktop, 4-5 times longer on a cluster core.
+TIME_LAW_AP="06:00:00"

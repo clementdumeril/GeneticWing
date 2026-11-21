@@ -15,6 +15,10 @@ family_flag=()
 if [ "${FAMILY:-s1}" != "s1" ]; then
     family_flag=(--family "$FAMILY")
 fi
+# The aircraft (sbxc, advanced_plane). Only phase3_dataset.py and sixdof_compare.py take it; the dataset and the
+# VAE record it, and the later steps read it from them.
+PLATFORM=${PLATFORM:-sbxc}
+platform_flag=(--platform "$PLATFORM")
 mkdir -p "$DATA/shards" "$DATA/logs"
 
 # Worker counts come from what SLURM granted. Not from `nproc`: GNU nproc
