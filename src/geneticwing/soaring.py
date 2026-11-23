@@ -52,10 +52,19 @@ INFEASIBLE_OFFSET = 1e3
 
 @dataclass(frozen=True)
 class LoiterMission:
-    """Stay within ``radius`` (m) of ``center`` for the whole horizon."""
+    """Stay within ``radius`` (m) of ``center`` for the whole horizon.
+
+    With a ``drift`` (m/s) the circle moves: centred on ``center + drift * t``. A circle drifting with the
+    thermal's drift follows the thermal (the weather family's mission: climb in the thermal wherever the wind
+    carries it); a still one is a fixed area."""
 
     center: tuple[float, float]
     radius: float
+    drift: tuple[float, float] = (0.0, 0.0)
+
+    def center_at(self, t) -> np.ndarray:
+        """Centre at times ``t`` -> ``(..., 2)``."""
+        return np.asarray(self.center, float) + np.asarray(t, float)[..., None] * np.asarray(self.drift, float)
 
 
 @dataclass(frozen=True)
@@ -243,7 +252,7 @@ class SoaringProblem:
             h["aileron"] = np.full(p.shape[:-1], -1.0)
         m = sc.mission
         if isinstance(m, LoiterMission):
-            r = np.linalg.norm(p[..., :2] - np.asarray(m.center), axis=-1)
+            r = np.linalg.norm(p[..., :2] - m.center_at(np.broadcast_to(s.t, p.shape[:-1])), axis=-1)
             h["mission"] = (r - m.radius) / m.radius
         else:
             d = np.linalg.norm(p[..., -1, :2] - np.asarray(m.goal), axis=-1)

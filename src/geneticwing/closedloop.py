@@ -45,7 +45,7 @@ from geneticwing.planning.local import solve_local
 from geneticwing.policies import law_seeds, seed_theta, simulate_law
 from geneticwing.seeding import fit_genome
 from geneticwing.simulation import TrackerConfig, simulate_tracking
-from geneticwing.soaring import Evaluation, SoaringProblem, SoaringScenario
+from geneticwing.soaring import Evaluation, LoiterMission, SoaringProblem, SoaringScenario
 from geneticwing.strip import protected_cl, turn_loads
 from geneticwing.wind.base import UniformWind, WindField
 from geneticwing.wind.thermal import Thermal
@@ -111,9 +111,13 @@ def belief_scenario(
     air = UniformWind(tuple(wind)) + replace(thermal, center=tuple(center), w_star=belief.w_star, drift=tuple(wind[:2]))
     v_air = np.asarray(velocity, dtype=float) - air(np.asarray(position, dtype=float), 0.0)
     in_flight = acceleration is not None
+    mission = situation.mission
+    if isinstance(mission, LoiterMission) and any(mission.drift):  # a circle that follows the thermal: the believed one
+        mission = replace(mission, center=tuple(float(x) for x in center), drift=tuple(float(x) for x in wind[:2]))
     return replace(
         situation,
         wind=air,
+        mission=mission,
         start=tuple(float(x) for x in position),
         heading_deg=float(np.degrees(np.arctan2(v_air[0], v_air[1])) % 360.0),
         airspeed=float(np.linalg.norm(v_air)),

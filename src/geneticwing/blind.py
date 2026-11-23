@@ -224,7 +224,7 @@ class BlindPlannedPilot(BlindMixin, PlannedClimbPilot):
             wind=UniformWind((wind[0], wind[1], 0.0)) + Thermal(center=center_t, w_star=w_star, z_i=self.planner_z_i(task),
                                                                 drift=tuple(wind)),
             start=tuple(float(x) for x in p), heading_deg=float(np.degrees(np.arctan2(v_air[0], v_air[1])) % 360.0),
-            airspeed=float(np.linalg.norm(v_air)), horizon=self.block, mission=LoiterMission(center_t, 300.0),
+            airspeed=float(np.linalg.norm(v_air)), horizon=self.block, mission=LoiterMission(center_t, 300.0, drift=tuple(wind[:2])),
             thrust_max=0.0, n_control=32, strip_wing=task.strip_wing,
         )
         span = min(self.block, task.time_limit - t)

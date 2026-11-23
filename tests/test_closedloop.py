@@ -84,3 +84,45 @@ def test_turbulence_moves_the_flight_off_the_calm_one():
     assert len(calm.plans) == len(rough.plans) == 1
     assert np.max(np.abs(calm.state.position[0, -1] - rough.state.position[0, -1])) > 0.1
     assert np.std(np.diff(rough.state.wind[0, :, 2])) > np.std(np.diff(calm.state.wind[0, :, 2]))
+
+
+def test_the_weather_mission_follows_the_drifting_thermal():
+    """The weather family's circle drifts with the thermal: in the situation, in the canonical frame the command
+    planners use, and in the scenario a replanning planner sees at t0 (centred on the thermal of that moment)."""
+    from geneticwing.benchmarks import canonical_scenario, heading_context_raw, weather_family
+    from geneticwing.soaring import LoiterMission
+
+    situation, context = weather_family(601)  # a windy one
+    wind = np.asarray(situation.mission.drift)
+    assert np.linalg.norm(wind) > 4.0
+    thermal = next(c for c in situation.wind.components if hasattr(c, "drift"))
+    np.testing.assert_allclose(situation.mission.drift, thermal.drift)
+    np.testing.assert_allclose(situation.mission.center_at(40.0), np.asarray(thermal.center) + 40.0 * wind)
+
+    canonical = canonical_scenario(context)
+    raw = heading_context_raw(context)
+    np.testing.assert_allclose(canonical.mission.center, raw[:2], atol=1e-9)
+    np.testing.assert_allclose(canonical.mission.drift, raw[4:6], atol=1e-9)
+    assert np.linalg.norm(canonical.mission.drift) == np.linalg.norm(wind)
+
+    later = belief_scenario(situation, exact_belief(situation), 30.0, np.array([0.0, 0.0, 300.0]),
+                            np.array([10.0, 0.0, 0.0]))
+    np.testing.assert_allclose(later.mission.center, situation.mission.center_at(30.0))
+    # a position 50 m from the drifted thermal at 30 s is inside the circle, 50 m from the start point is not
+    p = np.asarray(situation.mission.center_at(30.0))
+    problem = SoaringProblem(situation)
+    from geneticwing.flatness import flat_state
+
+    def mission_hinge(xy, t):
+        pos = np.array([[[xy[0], xy[1], 300.0]]])
+        s = flat_state(situation.aircraft, np.array([[t]]), pos, np.zeros_like(pos) + [0, 10, 0], np.zeros_like(pos),
+                       situation.wind(pos, np.array([[t]])))
+        return float(np.max(problem.hinges(s)["mission"]))
+
+    assert mission_hinge(p + [50.0, 0.0], 30.0) < 0.0  # 50 m from the thermal it follows
+    # a still circle (a fixed area) left behind: the same point is farther from its centre
+    still = SoaringProblem(replace(situation, mission=LoiterMission(situation.mission.center, 300.0)))
+    pos = np.array([[[p[0] + 50.0, p[1], 300.0]]])
+    s = flat_state(situation.aircraft, np.array([[30.0]]), pos, np.zeros_like(pos) + [0, 10, 0], np.zeros_like(pos),
+                   situation.wind(pos, np.array([[30.0]])))
+    assert float(np.max(still.hinges(s)['mission'])) > mission_hinge(p + [50.0, 0.0], 30.0)

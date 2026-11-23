@@ -243,7 +243,7 @@ def weather_family(instance: int, platform: Platform = SBXC) -> tuple[SoaringSce
         start=start,
         heading_deg=float(rng.uniform(0.0, 360.0)),
         horizon=60.0,
-        mission=LoiterMission(center=(0.0, 0.0), radius=300.0),
+        mission=LoiterMission(center=(0.0, 0.0), radius=300.0, drift=wind),  # follow the thermal
         n_control=32,
         **platform.scenario_fields(),
     )
@@ -289,8 +289,10 @@ def canonical_scenario(context: np.ndarray, platform: Platform = SBXC, **overrid
     """
     raw = heading_context_raw(context)
     ahead, left, z, w_star, wind_ahead, wind_left = raw[:6]
+    mission = LoiterMission(center=(ahead, left), radius=300.0)
     if len(raw) == WEATHER_CONTEXT_DIM:
         wind = weather_air((ahead, left), w_star, raw[6], (wind_ahead, wind_left))
+        mission = replace(mission, drift=(wind_ahead, wind_left))  # as the weather family: follow the thermal
     else:
         wind = UniformWind((wind_ahead, wind_left, 0.0)) + Thermal(center=(ahead, left), w_star=w_star,
                                                                     drift=(wind_ahead, wind_left))
@@ -300,7 +302,7 @@ def canonical_scenario(context: np.ndarray, platform: Platform = SBXC, **overrid
         start=(0.0, 0.0, z),
         heading_deg=90.0,  # compass east = +x
         horizon=60.0,
-        mission=LoiterMission(center=(ahead, left), radius=300.0),
+        mission=mission,
         n_control=32,
         **platform.scenario_fields(),
     )
