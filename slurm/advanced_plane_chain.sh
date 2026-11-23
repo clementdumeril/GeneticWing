@@ -3,6 +3,7 @@
 # login node:
 #   bash slurm/advanced_plane_chain.sh          # everything, from the law
 #   bash slurm/advanced_plane_chain.sh vae      # from the command VAE (dataset already merged)
+#   bash slurm/advanced_plane_chain.sh distill  # from the distillation (command VAE trained)
 #   bash slurm/advanced_plane_chain.sh sixdof   # only the Gazebo flights (VAE and flow done)
 # law -> teacher shards -> merge -> command VAE (d = 16) -> distill -> the 80 test situations planned with the
 # point mass and flown by the point mass and by the Advanced Plane as Gazebo flies it. No DAgger round: the
@@ -38,6 +39,10 @@ if [ "$from" = "all" ] || [ "$from" = "vae" ]; then
     vae=$(submit "$dep" "${cpu[@]}" --time="$TIME_PHYSICS" --output="$logs/%x-%j.out" slurm/physics.sbatch)
     dep=$(submit "$vae" "${cpu[@]}" --time="$TIME_DISTILL" --output="$logs/%x-%j.out" slurm/distill.sbatch)
     echo "command VAE $vae -> distill $dep"
+fi
+if [ "$from" = "distill" ]; then
+    dep=$(submit "" "${cpu[@]}" --time="$TIME_DISTILL" --output="$logs/%x-%j.out" slurm/distill.sbatch)
+    echo "distill $dep"
 fi
 dep=$(submit "$dep" "${cpu[@]}" --time="$TIME_SIXDOF" --output="$logs/%x-%j.out" slurm/sixdof.sbatch)
 echo "Gazebo flights: $dep"

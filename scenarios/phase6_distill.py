@@ -18,7 +18,9 @@ C. on the dataset's test situations, against the teacher, compare:
 Every candidate is decoded into commands and flown by the simulator, with the
 teacher's margins and the strip wing, as in ``phase3_physics.py --strip --margins``.
 Stage A is cached in ``<out>/ga_train.npz``: a rerun only retrains and re-evaluates
-(``--cache-from`` reuses another run's). ``--inflight`` adds the GA's climb plans
+(``--cache-from`` reuses another run's). The cache records the dataset and VAE it was computed
+with: GA points are latent codes of that VAE, so a cache from another dataset or VAE is redone
+(refused with ``--cache-from``). ``--inflight`` adds the GA's climb plans
 recorded in flight (``phase5_crosscountry.py --record``), DAgger-style: the
 generator then also sees the aircraft's state (bank, airspeed, C_L;
 ``closedloop.state_features``), level flight for the situations of stage A.
@@ -29,6 +31,7 @@ Run: ``python scenarios/phase6_distill.py --data D/dataset.npz --vae D/physics/c
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -143,6 +146,28 @@ def evaluate_test(job):
     return instance, out
 
 
+def fingerprint(*paths: Path) -> str:
+    """SHA-1 of the files' bytes: which dataset and VAE a GA cache belongs to."""
+    h = hashlib.sha1()
+    for path in paths:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    return h.hexdigest()
+
+
+def stale_reason(cache: Path, key: str, sources: tuple[Path, ...], first: dict) -> str | None:
+    """Why the GA cache cannot be reused with these sources, or None if it can."""
+    a = np.load(cache)
+    if "source" in a.files:
+        if str(a["source"]) != key:
+            return "computed with another dataset or VAE"
+    elif any(cache.stat().st_mtime < path.stat().st_mtime for path in sources):  # an older cache, no fingerprint
+        return "older than the dataset or the VAE"
+    missing = [int(i) for i in a["instance"] if ("train", int(i)) not in first]
+    return f"training situations {missing[:3]} not in the dataset" if missing else None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", type=Path, required=True, help="strip dataset (phase3_strip_v2)")
@@ -182,7 +207,13 @@ def main() -> None:
 
     # A. The GA on the training situations (cached).
     cache = args.cache_from or args.out / "ga_train.npz"
-    if cache.exists():
+    sources = (args.data, args.vae)
+    key, why = fingerprint(*sources), None
+    if cache.exists() and (why := stale_reason(cache, key, sources, first)):
+        if args.cache_from:
+            raise SystemExit(f"--cache-from {cache}: {why}")
+        log(f"GA cache {cache} ignored: {why}")
+    if cache.exists() and not why:
         a = np.load(cache)
         xs, fits, costs, done = a["x"], a["fitness"], a["cost"], a["instance"]
         log(f"GA solutions loaded from {cache}: {len(done)} situations")
@@ -197,7 +228,7 @@ def main() -> None:
         done = np.array([r[0] for r in rows])
         xs = np.array([r[1] for r in rows])
         fits, costs = np.array([r[2] for r in rows]), np.array([r[3] for r in rows])
-        np.savez(cache, instance=done, x=xs, fitness=fits, cost=costs)
+        np.savez(cache, instance=done, x=xs, fitness=fits, cost=costs, source=key)
     feasible = fits < INFEASIBLE_OFFSET
     teach_train = np.array([teacher.get(int(i), np.nan) for i in done])
     both = feasible & np.isfinite(teach_train)
