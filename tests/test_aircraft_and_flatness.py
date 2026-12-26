@@ -1,3 +1,5 @@
+"""Drag polar, steady glide, coordinated turn and netto variometer, through the flat map."""
+
 import numpy as np
 import pytest
 
@@ -67,7 +69,7 @@ def test_coordinated_level_turn():
     t = np.linspace(0, 2 * np.pi / omega, n)
     p = radius * np.stack([np.cos(omega * t), np.sin(omega * t), np.zeros(n)], axis=-1)
     v = speed * np.stack([-np.sin(omega * t), np.cos(omega * t), np.zeros(n)], axis=-1)
-    a = -omega**2 * p
+    a = -(omega**2) * p
     s = flat_state(AC, t, p, v, a, np.zeros((n, 3)))
     bank = np.arctan(speed**2 / (AC.g * radius))
     # Counter-clockwise seen from above is a left turn: negative bank.

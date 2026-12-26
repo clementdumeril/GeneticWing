@@ -3,9 +3,13 @@
 Reads the flights saved by ``phase5_view.py`` (the ``DATA`` block of its HTML page) and renders them off screen with
 PyVista: thermal columns drifting with the wind, the planned-climb sailplane (red) and the circling-rule one (grey),
 each with its trail (the red one coloured by climb rate), and a camera that follows the red sailplane. Time runs
-slower in the climbs than in the glides. The aircraft and the thermal cores are drawn larger than life.
-Run (README figure): ``python scenarios/xc_render3d.py results/phase5_view/xc.html docs/figures/xc_20km_3d.gif --fps 10
---climb-step 1 --glide-step 10 --until 1300 --size 560 315 --frame-ms 100``
+slower in the climbs than in the glides. The aircraft and the thermal cores are drawn larger than life. Needs
+PyVista (``pip install -e ".[render]"``).
+
+Run (README figure)::
+
+    python scenarios/xc_render3d.py results/phase5_view/xc.html docs/figures/xc_20km_3d.gif --fps 10 \
+        --climb-step 1 --glide-step 10 --until 1300 --size 560 315 --frame-ms 100
 """
 
 from __future__ import annotations
@@ -74,8 +78,14 @@ def smooth(x: np.ndarray, t: np.ndarray, tau: float) -> np.ndarray:
     return y
 
 
-def reencode(path: Path, frame_ms: int, hold_ms: int, repeats: int = 0, colors: int = 112,
-             swatches=("#d7301f", "#a8261a", "#e8604f", "#7a1b12", "#7d7d7d", "#1F3FD6")) -> int:
+def reencode(
+    path: Path,
+    frame_ms: int,
+    hold_ms: int,
+    repeats: int = 0,
+    colors: int = 112,
+    swatches=("#d7301f", "#a8261a", "#e8604f", "#7a1b12", "#7d7d7d", "#1F3FD6"),
+) -> int:
     """Rewrite the GIF with one palette for every frame and no dithering (about 30 % smaller, no flicker).
 
     The palette is taken from eight frames plus the sailplane's red and the trail's colour map, so small
@@ -107,8 +117,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("page", type=Path, help="HTML page written by phase5_view.py")
     parser.add_argument("out", type=Path, help=".gif")
-    parser.add_argument("--size", type=int, nargs=2, default=(720, 405))
-    parser.add_argument("--fps", type=int, default=24)
+    parser.add_argument("--size", type=int, nargs=2, default=(720, 405), help="width and height, pixels")
+    parser.add_argument("--fps", type=int, default=24, help="frames per second of the GIF")
     parser.add_argument("--climb-step", type=float, default=3.0, help="seconds of flight per frame while climbing")
     parser.add_argument("--glide-step", type=float, default=24.0, help="seconds of flight per frame while gliding")
     parser.add_argument("--scale", type=float, default=22.0, help="aircraft drawn this many times larger")
@@ -159,10 +169,22 @@ def main() -> None:
     thermal_actors = []
     for th in thermals:
         strength = np.clip((th["w"] - 1.0) / 2.0, 0.0, 1.0)
-        column = pv.Cylinder(center=(th["c"][0], th["c"][1], CEILING / 2), direction=(0, 0, 1),
-                             radius=args.thermal_radius, height=CEILING, resolution=28, capping=False)
-        core = pv.Cylinder(center=(th["c"][0], th["c"][1], CEILING / 2), direction=(0, 0, 1),
-                           radius=0.4 * args.thermal_radius, height=CEILING, resolution=20, capping=False)
+        column = pv.Cylinder(
+            center=(th["c"][0], th["c"][1], CEILING / 2),
+            direction=(0, 0, 1),
+            radius=args.thermal_radius,
+            height=CEILING,
+            resolution=28,
+            capping=False,
+        )
+        core = pv.Cylinder(
+            center=(th["c"][0], th["c"][1], CEILING / 2),
+            direction=(0, 0, 1),
+            radius=0.4 * args.thermal_radius,
+            height=CEILING,
+            resolution=20,
+            capping=False,
+        )
         cloud = pv.ParametricEllipsoid(2.6 * args.thermal_radius, 2.6 * args.thermal_radius, 45.0)
         cloud.translate((th["c"][0], th["c"][1], CEILING + 45.0), inplace=True)
         a1 = pl.add_mesh(column, color="#ffb066", opacity=0.05 + 0.08 * strength, ambient=0.5, specular=0.0)
@@ -190,8 +212,15 @@ def main() -> None:
                 shadow = pv.lines_from_points(f["p"][: i + 1] * [1, 1, 0] + [0, 0, 0.5])
                 if key == "ga":
                     trail["climb (m/s)"] = f["vz"][: i + 1]
-                    pl.add_mesh(trail, name="trail_ga", scalars="climb (m/s)", cmap="RdYlGn", clim=(-2.5, 4.0),
-                                line_width=4, show_scalar_bar=False)
+                    pl.add_mesh(
+                        trail,
+                        name="trail_ga",
+                        scalars="climb (m/s)",
+                        cmap="RdYlGn",
+                        clim=(-2.5, 4.0),
+                        line_width=4,
+                        show_scalar_bar=False,
+                    )
                 else:
                     pl.add_mesh(trail, name="trail_rule", color="#8c8c8c", line_width=3)
                 pl.add_mesh(shadow, name=f"shadow_{key}", color="#6f7a5c", line_width=2, opacity=0.5)
@@ -210,13 +239,28 @@ def main() -> None:
         state = "arrived" if arrived else ("climbing" if ga["mode"][i] == 1 else "gliding")
         j = min(np.searchsorted(rule["t"], now), len(rule["t"]) - 1)
         rule_state = "arrived" if now >= rule["t"][-1] else f"{max(rule['p'][j, 0], 0.0) / 1000:4.1f} km"
-        pl.add_text(f"t = {int(now // 60):02d}:{int(now % 60):02d}    {max(ga['p'][i, 0], 0.0) / 1000:4.1f} km of 20    "
-                    f"altitude {z:3.0f} m    vario {vz:+.1f} m/s    {state}", name="hud", position="upper_left",
-                    font_size=10, color="#1b2733")
-        pl.add_text(f"red: planned climbs (latent GA)\ngrey: circling rule ({rule_state})", name="legend",
-                    position="lower_right", font_size=9, color="#1b2733")
-        pl.add_text("SB-XC, 20 km through drifting thermals (drawn larger than life)",
-                    name="caption", position="lower_left", font_size=8, color="#3d4b57")
+        pl.add_text(
+            f"t = {int(now // 60):02d}:{int(now % 60):02d}    {max(ga['p'][i, 0], 0.0) / 1000:4.1f} km of 20    "
+            f"altitude {z:3.0f} m    vario {vz:+.1f} m/s    {state}",
+            name="hud",
+            position="upper_left",
+            font_size=10,
+            color="#1b2733",
+        )
+        pl.add_text(
+            f"red: planned climbs (latent GA)\ngrey: circling rule ({rule_state})",
+            name="legend",
+            position="lower_right",
+            font_size=9,
+            color="#1b2733",
+        )
+        pl.add_text(
+            "SB-XC, 20 km through drifting thermals (drawn larger than life)",
+            name="caption",
+            position="lower_left",
+            font_size=8,
+            color="#3d4b57",
+        )
         if args.preview is not None:
             pl.screenshot(str(args.out.with_name(f"{args.out.stem}_frame{k}.png")))
             continue

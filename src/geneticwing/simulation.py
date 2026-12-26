@@ -23,7 +23,9 @@ the integrated states, so the same metrics apply to plans and to flights.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -31,11 +33,17 @@ from geneticwing.aircraft import Aircraft
 from geneticwing.flatness import FlatState, flat_state
 from geneticwing.wind.base import WindField
 
+if TYPE_CHECKING:
+    from geneticwing.gzplant import GazeboPlant
+    from geneticwing.sixdof import SixDofPlant
+
 _UP = np.array([0.0, 0.0, 1.0])
 
 
 @dataclass(frozen=True)
 class TrackerConfig:
+    """Gains and limits of the path tracker, and the attitude lag standing in for the autopilot (module docstring)."""
+
     k_p: float = 0.3  # 1/s^2, cross-track position
     k_v: float = 1.0  # 1/s, cross-track velocity
     k_z: float = 0.05  # 1/s^2, altitude, kept soft: altitude is the energy buffer
@@ -49,7 +57,7 @@ class TrackerConfig:
     search_window: int = 50  # reference samples scanned ahead of the last match
 
 
-def _air_frame(v_air: np.ndarray):
+def _air_frame(v_air: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Unit air velocity, 'up' normal to it, and right wing direction; batched over ``(..., 3)``."""
     v_hat = v_air / np.maximum(np.linalg.norm(v_air, axis=-1, keepdims=True), 1e-9)
     up_perp = _UP - np.sum(_UP * v_hat, axis=-1, keepdims=True) * v_hat
@@ -60,7 +68,12 @@ def _air_frame(v_air: np.ndarray):
 def aerodynamic_acceleration(
     aircraft: Aircraft, v_air: np.ndarray, cl: np.ndarray, bank: np.ndarray, thrust: np.ndarray
 ) -> np.ndarray:
-    """Inertial acceleration of the point mass for given lift coefficient, bank and thrust (batched)."""
+    """Inertial acceleration (m/s^2, ENU) of the point mass for given lift coefficient, bank and thrust.
+
+    ``v_air (..., 3)`` is the velocity relative to the air (m/s, ENU); ``cl``,
+    ``bank`` (rad, positive right wing down) and ``thrust`` (N, along
+    ``v_air``) have its leading shape.
+    """
     v_hat, up_perp, right = _air_frame(v_air)
     q_s = aircraft.dynamic_pressure(np.linalg.norm(v_air, axis=-1)) * aircraft.wing_area
     cl, bank, thrust = (np.asarray(x, dtype=float)[..., None] for x in (cl, bank, thrust))
@@ -69,7 +82,7 @@ def aerodynamic_acceleration(
     return (lift + (thrust - drag) * v_hat) / aircraft.mass - aircraft.g * _UP
 
 
-def rk4_step(accel, p, v, t: float, dt: float):
+def rk4_step(accel: Callable[[Any, Any, float], Any], p: Any, v: Any, t: float, dt: float) -> tuple[Any, Any, Any]:
     """One classical Runge-Kutta step of ``p' = v, v' = accel(p, v, t)``.
 
     Returns the new position and velocity, and the acceleration at the start of
@@ -100,11 +113,17 @@ def simulate_tracking(
     dt: float = 0.01,
     max_duration: float | None = None,
     initial_attitude: tuple[float, float] | None = None,
-    extra_drag=None,
-    cl_limit=None,
-    plant=None,
+    extra_drag: Callable[[float, float, float], float] | None = None,
+    cl_limit: Callable[[float, float, float], float] | None = None,
+    plant: SixDofPlant | GazeboPlant | None = None,
 ) -> FlatState:
     """Fly ``reference`` (a densely sampled plan) until its end point is passed.
+
+    The flight stops there, or after ``max_duration`` seconds (twice the
+    plan's duration by default). Positions and velocities are ENU and relative
+    to the ground; ``wind`` is evaluated on the flight's own clock, zero at the
+    start. Returns the ``N`` states flown, every ``dt`` seconds, as a flat
+    state of shape ``(N,)``.
 
     Commands are updated at ``1 / dt`` Hz and held over each RK4 step. The
     attitude loops start from ``initial_attitude`` (C_L, bank in rad), or from
@@ -114,13 +133,15 @@ def simulate_tracking(
     and ``cl_limit(airspeed, bank, cl)`` caps the C_L command further, e.g. to
     keep a strip wing's inner sections from stalling.
 
-    ``plant`` (a :class:`geneticwing.sixdof.SixDofPlant`) replaces the point
-    mass and its attitude lag: the C_L, bank and thrust commands go to the
-    6-DOF airframe's autopilot, which flies them with its own surfaces and
-    inertia, and its aerodynamics replace ``extra_drag``. The returned state's
-    ``thrust_required`` is then the motor's actual thrust (less ``extra_drag``,
-    which the scorer adds back for a strip wing), so a flight is scored on the
-    energy its motor really spent.
+    ``plant`` (a :class:`geneticwing.sixdof.SixDofPlant` or a one-aircraft
+    :class:`geneticwing.gzplant.GazeboPlant`) replaces the point mass and
+    its attitude lag: the C_L, bank and thrust commands go to the 6-DOF
+    airframe's autopilot, which flies them with its own surfaces and inertia,
+    and its aerodynamics replace ``extra_drag``. The returned state's
+    ``thrust_required`` is then the thrust commanded to the motor (less
+    ``extra_drag``, which the scorer adds back for a strip wing), so a flight
+    is scored on its motor's thrust and not on the point mass's reading of the
+    trajectory. The Gazebo plant's rotor follows that command with a lag.
     """
     max_duration = 2.0 * float(reference.t[-1]) if max_duration is None else max_duration
     steps = int(round(max_duration / dt))
@@ -151,7 +172,7 @@ def simulate_tracking(
         tangent = v_r / np.linalg.norm(v_r)
 
         def normal(x):
-            return x - (x @ tangent) * tangent
+            return x - (x @ tangent) * tangent  # noqa: B023 - only called in this iteration
 
         w = wind(p[k], t)
         airspeed = np.linalg.norm(v[k] - w)
@@ -206,6 +227,8 @@ def simulate_tracking(
     if plant is not None:
         spent = motor[:n]
         if extra_drag is not None:
-            spent = spent - np.array([float(extra_drag(va, b, c)) for va, b, c in zip(state.airspeed, state.bank, state.cl)])
+            spent = spent - np.array(
+                [float(extra_drag(va, b, c)) for va, b, c in zip(state.airspeed, state.bank, state.cl)]
+            )
         state = replace(state, thrust_required=spent)
     return state

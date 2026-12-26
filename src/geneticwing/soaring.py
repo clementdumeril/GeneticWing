@@ -36,18 +36,19 @@ and infeasible ones are ranked by total violation.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from geneticwing.aircraft import Aircraft
 from geneticwing.flatness import FlatState, flat_state
 from geneticwing.spline import ClampedBSpline
-from geneticwing.strip import StripWing, turn_loads
+from geneticwing.strip import StripWing, TurnLoads, turn_loads
 from geneticwing.wind.base import WindField
 
-INFEASIBLE_OFFSET = 1e3
+INFEASIBLE_OFFSET = 1e3  # added to the violation, so an infeasible fitness stays above any feasible cost
 
 
 @dataclass(frozen=True)
@@ -62,8 +63,8 @@ class LoiterMission:
     radius: float
     drift: tuple[float, float] = (0.0, 0.0)
 
-    def center_at(self, t) -> np.ndarray:
-        """Centre at times ``t`` -> ``(..., 2)``."""
+    def center_at(self, t: ArrayLike) -> np.ndarray:
+        """Centre (m) at times ``t`` (s), shape ``(...)`` -> ``(..., 2)``."""
         return np.asarray(self.center, float) + np.asarray(t, float)[..., None] * np.asarray(self.drift, float)
 
 
@@ -77,10 +78,16 @@ class GoalMission:
 
 @dataclass(frozen=True)
 class SoaringScenario:
+    """One planning problem: aircraft, air, initial state, mission, limits and discretization.
+
+    Positions are ENU in metres. The aircraft's own ``max_thrust`` is not used
+    by the planners: the motor limit is ``thrust_max``.
+    """
+
     name: str
     aircraft: Aircraft
     wind: WindField
-    start: tuple[float, float, float]
+    start: tuple[float, float, float]  # m
     heading_deg: float  # compass heading of the initial air velocity
     airspeed: float  # initial airspeed, m/s, level flight
     horizon: float  # s
@@ -113,13 +120,13 @@ class SoaringScenario:
 class Evaluation:
     """Per-individual results, each ``(P,)`` unless noted."""
 
-    cost: np.ndarray  # normalized net energy
+    cost: np.ndarray  # normalized net energy, 1 = level cruise on the motor
     net_energy: np.ndarray  # J
     propulsive_energy: np.ndarray  # J
     stored_energy: np.ndarray  # J, m g delta E_spec
     altitude_gain: np.ndarray  # m
-    violation: np.ndarray
-    constraints: np.ndarray  # (P, C), KS-aggregated, feasible when <= 0
+    violation: np.ndarray  # sum over constraints of mean squared and peak hinge, 0 when feasible
+    constraints: np.ndarray  # (P, C), KS-aggregated in the order of CONSTRAINTS, feasible when <= 0
     fitness: np.ndarray  # Deb ranking key, lower is better
     state: FlatState | None = field(default=None, repr=False)
 
@@ -129,7 +136,12 @@ class Evaluation:
 
 
 class SoaringProblem:
-    """Batched decoding and evaluation of genomes for one scenario."""
+    """Batched decoding and evaluation of genomes for one scenario.
+
+    A genome has ``dim = 3 (n_control - 3)`` genes, ordered ``omega, V, gamma``
+    (rad/s, m/s, rad) for each free control point in turn. ``P`` is the
+    population size and ``N`` the scenario's ``n_samples``.
+    """
 
     CONSTRAINTS = (
         "thrust_max",
@@ -146,7 +158,7 @@ class SoaringProblem:
         "mission",
     )
 
-    def __init__(self, scenario: SoaringScenario):
+    def __init__(self, scenario: SoaringScenario) -> None:
         self.scenario = sc = scenario
         ac = sc.aircraft
         self.spline = ClampedBSpline(sc.n_control, sc.degree)
@@ -179,13 +191,15 @@ class SoaringProblem:
 
     # -- genome -----------------------------------------------------------------
     def to_physical(self, x: np.ndarray) -> np.ndarray:
+        """Normalized genes ``(..., dim)``, clipped to [0, 1] -> rad/s, m/s and rad."""
         return self.lower + np.clip(x, 0.0, 1.0) * (self.upper - self.lower)
 
     def to_normalized(self, genes: np.ndarray) -> np.ndarray:
+        """Inverse of :meth:`to_physical`, without clipping."""
         return (genes - self.lower) / (self.upper - self.lower)
 
     def straight_genome(self) -> np.ndarray:
-        """Normalized genome continuing the initial velocity in a straight line."""
+        """Normalized genome ``(dim,)`` continuing the initial velocity in a straight line."""
         speed = np.linalg.norm(self.v0)
         gamma = np.arcsin(self.v0[2] / speed)
         genes = np.tile([0.0, speed, gamma], self.n_free)
@@ -207,13 +221,15 @@ class SoaringProblem:
 
     # -- evaluation ---------------------------------------------------------------
     def flat(self, x: np.ndarray) -> FlatState:
+        """Flat state of normalized genomes ``(P, dim)`` in the scenario's wind, sampled at ``self.t``: ``(P, N)``."""
         cp = self.decode(x)
         p, v, a = (np.einsum("nm,pmd->pnd", b, cp) for b in self._bases)
         t = np.broadcast_to(self.t, p.shape[:-1])
         return flat_state(self.scenario.aircraft, t, p, v, a, self.scenario.wind(p, t))
 
-    def thrust_and_loads(self, s: FlatState):
-        """Thrust the trajectory needs, including aileron drag when the strip wing is on, and the turn loads."""
+    def thrust_and_loads(self, s: FlatState) -> tuple[np.ndarray, TurnLoads | None]:
+        """Thrust the trajectory needs (N), including aileron drag when the strip wing is on, and the turn loads
+        (None without a strip wing)."""
         sc = self.scenario
         if sc.strip_wing is None:
             return s.thrust_required, None
@@ -221,7 +237,11 @@ class SoaringProblem:
         return s.thrust_required + loads.extra_drag, loads
 
     def hinges(self, s: FlatState) -> dict[str, np.ndarray]:
-        """Normalized constraint functions, ``(P, N)`` each, positive when violated."""
+        """Normalized constraint functions by name, positive when violated.
+
+        Each is ``(P, N)``, except the mission of a :class:`GoalMission`, ``(P, 1)``: it
+        applies to the last sample only. Constraints that are off are -1 throughout.
+        """
         sc, ac = self.scenario, self.scenario.aircraft
         w = ac.weight
         p = s.position
@@ -260,7 +280,7 @@ class SoaringProblem:
         return h
 
     def evaluate(self, x: np.ndarray, keep_state: bool = False) -> Evaluation:
-        sc, ac = self.scenario, self.scenario.aircraft
+        """Decode and score normalized genomes ``(P, dim)``; ``keep_state`` keeps the trajectories in the result."""
         return self.score(self.flat(x), keep_state)
 
     def score(self, s: FlatState, keep_state: bool = False) -> Evaluation:
@@ -302,5 +322,5 @@ class SoaringProblem:
         )
 
     def fitness(self, x: np.ndarray) -> np.ndarray:
-        """Ranking key for the evolutionary optimizers, lower is better."""
+        """Ranking key ``(P,)`` for the evolutionary optimizers, lower is better."""
         return self.evaluate(x).fitness

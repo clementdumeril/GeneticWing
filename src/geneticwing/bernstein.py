@@ -33,9 +33,7 @@ def basis(degree: int, tau: np.ndarray) -> np.ndarray:
     return comb(degree, i) * tau**i * (1.0 - tau) ** (degree - i)
 
 
-def derivative_control_points(
-    control_points: np.ndarray, duration: np.ndarray | float, order: int = 1
-) -> np.ndarray:
+def derivative_control_points(control_points: np.ndarray, duration: np.ndarray | float, order: int = 1) -> np.ndarray:
     """Control points of the ``order``-th time derivative.
 
     ``control_points`` is ``(..., n + 1, d)`` and ``duration`` broadcasts
@@ -93,13 +91,15 @@ class PiecewiseBernstein:
 
     @property
     def degree(self) -> int:
+        """Polynomial degree ``n`` shared by all segments."""
         return self.control_points.shape[1] - 1
 
     @property
     def total_duration(self) -> float:
+        """Sum of the segment durations, s."""
         return float(self.durations.sum())
 
-    def sample(self, samples_per_segment: int, max_order: int = 3):
+    def sample(self, samples_per_segment: int, max_order: int = 3) -> tuple[np.ndarray, list[np.ndarray]]:
         """Sample time and derivatives ``0..max_order`` along the whole chain.
 
         Returns ``(t, [p, v, a, ...])`` with ``t`` of shape ``(N,)`` and each

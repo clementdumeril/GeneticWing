@@ -1,9 +1,10 @@
 """Merge dataset shards written by ``phase3_dataset.py --first ... --count ...``.
 
-Run: ``python scenarios/phase3_merge.py SHARD_DIR [MORE_DIRS_OR_FILES ...] --out dataset.npz``
+Reads shard files, or every ``.npz`` of the folders given, and writes one
+dataset with the same keys. Every shard must come from the same tuned law (same
+``theta``) and platform; instance ids must not repeat across shards.
 
-Every shard must come from the same tuned law (same ``theta``) and platform;
-instance ids must not repeat across shards.
+Run: ``python scenarios/phase3_merge.py D/shards --out D/dataset.npz``
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import numpy as np
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("sources", nargs="+", type=Path, help="shard files or directories of shards")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True, help="the merged .npz")
     args = parser.parse_args()
 
     files = []

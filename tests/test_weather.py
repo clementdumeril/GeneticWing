@@ -1,6 +1,7 @@
 """Thermals of a real day: Allen's profile, the living thermal field and the tasks (no network)."""
 
 import numpy as np
+import pytest
 
 from geneticwing.crosscountry import ThermalField
 from geneticwing.weather import (
@@ -19,9 +20,21 @@ def _day(w_star=2.5, z_i=2000.0, wind=(3.0, 1.0)):
     x, y, hours = np.arange(-20e3, 20e3 + 1, 2.5e3), np.arange(-15e3, 15e3 + 1, 2.5e3), np.arange(8, 20)
     shape = (len(hours), len(y), len(x))
     full = lambda v: np.full(shape, float(v))  # noqa: E731
-    return ConvectiveDay("test", "2025-07-12", x, y, hours, full(300.0), full(z_i), np.full(len(hours), z_i),
-                         full(w_star), full(1500.0), np.broadcast_to(np.array(wind, float), shape + (2,)).copy(),
-                         full(0.0), full(0.0))
+    return ConvectiveDay(
+        "test",
+        "2025-07-12",
+        x,
+        y,
+        hours,
+        full(300.0),
+        full(z_i),
+        np.full(len(hours), z_i),
+        full(w_star),
+        full(1500.0),
+        np.broadcast_to(np.array(wind, float), shape + (2,)).copy(),
+        full(0.0),
+        full(0.0),
+    )
 
 
 def test_allen_profile_mean_is_the_mean_updraft():
@@ -88,6 +101,7 @@ def test_weather_task():
     assert -0.5 < task.sink(np.array([0.0, 0.0, 300.0]))[2] < 0.0
 
 
+@pytest.mark.slow
 def test_thermals_stay_even_around_the_route_in_a_crosswind():
     # A strong wind: the thermals that drift across the route must be there on both sides until the end.
     counts = np.zeros(2)
@@ -96,8 +110,10 @@ def test_thermals_stay_even_around_the_route_in_a_crosswind():
         c = np.array([th.center for th in task.thermals]) + np.array(task.wind) * task.time_limit
         alive = np.array([task.thermal_at(i, task.time_limit) is not None for i in range(len(task.thermals))])
         along = alive & (c[:, 0] > 0.0) & (c[:, 0] < 20_000.0)
-        counts += [np.sum(along & (c[:, 1] > -3_000.0) & (c[:, 1] < 0.0)),
-                   np.sum(along & (c[:, 1] > 0.0) & (c[:, 1] < 3_000.0))]
+        counts += [
+            np.sum(along & (c[:, 1] > -3_000.0) & (c[:, 1] < 0.0)),
+            np.sum(along & (c[:, 1] > 0.0) & (c[:, 1] < 3_000.0)),
+        ]
     assert counts.min() > 0.75 * counts.max()
 
 

@@ -16,11 +16,18 @@ from __future__ import annotations
 from functools import cached_property
 
 import numpy as np
+from numpy.typing import ArrayLike
 from scipy.interpolate import BSpline
 
 
 class ClampedBSpline:
-    def __init__(self, n_control: int, degree: int = 5):
+    """Basis of a clamped B-spline with ``n_control`` control points and uniform interior knots on [0, 1].
+
+    The object holds the basis only; control points and duration are arguments
+    of the methods, so one instance serves a whole population.
+    """
+
+    def __init__(self, n_control: int, degree: int = 5) -> None:
         if n_control < degree + 1:
             raise ValueError("need at least degree + 1 control points")
         self.n_control = n_control
@@ -35,22 +42,22 @@ class ClampedBSpline:
         k = self.degree
         return np.array([self.knots[i + 1 : i + k + 1].mean() for i in range(self.n_control)])
 
-    def basis(self, tau: np.ndarray, order: int = 0) -> np.ndarray:
+    def basis(self, tau: ArrayLike, order: int = 0) -> np.ndarray:
         """Basis functions (or their ``order``-th tau-derivative) at ``tau`` -> ``(N, n_control)``."""
         spline = self._basis.derivative(order) if order else self._basis
         return spline(np.asarray(tau, dtype=float))
 
-    def evaluate(self, control_points: np.ndarray, duration: float, tau: np.ndarray, order: int = 0) -> np.ndarray:
-        """``order``-th time derivative at ``tau`` for control points ``(..., n_control, d)``."""
+    def evaluate(self, control_points: np.ndarray, duration: float, tau: ArrayLike, order: int = 0) -> np.ndarray:
+        """``order``-th time derivative at ``tau`` for control points ``(..., n_control, d)`` -> ``(..., N, d)``."""
         return np.einsum("nm,...md->...nd", self.basis(tau, order), control_points) / duration**order
 
     def initial_control_points(
-        self, position: np.ndarray, velocity: np.ndarray, acceleration: np.ndarray, duration: float
+        self, position: ArrayLike, velocity: ArrayLike, acceleration: ArrayLike, duration: float
     ) -> np.ndarray:
-        """First three control points imposing position, velocity and acceleration at ``t = 0``.
+        """First three control points ``(3, d)`` imposing position, velocity and acceleration at ``t = 0``.
 
-        On a clamped spline only ``c_0..c_k`` influence the start, and the
-        system is triangular: ``c_0`` sets position, ``c_1`` velocity, ``c_2``
+        On a clamped spline only ``c_0..c_k`` influence the ``k``-th derivative
+        at the start, so the system is triangular: ``c_0`` sets position, ``c_1`` velocity, ``c_2``
         acceleration.
         """
         b1 = self.basis([0.0], 1)[0] / duration

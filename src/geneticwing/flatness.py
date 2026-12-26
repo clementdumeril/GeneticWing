@@ -36,13 +36,13 @@ _EPS = 1e-9
 class FlatState:
     """Quantities along a trajectory, each shaped ``(..., N)`` or ``(..., N, 3)``."""
 
-    t: np.ndarray
-    position: np.ndarray
-    velocity: np.ndarray
-    acceleration: np.ndarray
-    wind: np.ndarray
-    air_velocity: np.ndarray
-    airspeed: np.ndarray
+    t: np.ndarray  # s, as passed to flat_state: (N,) or (..., N)
+    position: np.ndarray  # m
+    velocity: np.ndarray  # m/s, inertial
+    acceleration: np.ndarray  # m/s^2, inertial
+    wind: np.ndarray  # m/s
+    air_velocity: np.ndarray  # m/s, velocity minus wind
+    airspeed: np.ndarray  # m/s
     air_path_angle: np.ndarray  # rad, positive climbing through the air mass
     lift: np.ndarray  # N, vector
     cl: np.ndarray
@@ -58,6 +58,7 @@ class FlatState:
 
     @property
     def ground_speed(self) -> np.ndarray:
+        """Norm of the inertial velocity, vertical component included, m/s."""
         return np.linalg.norm(self.velocity, axis=-1)
 
 
@@ -73,7 +74,14 @@ def flat_state(
     acceleration: np.ndarray,
     wind: np.ndarray,
 ) -> FlatState:
-    """Evaluate the flat map. ``wind`` is ``W(position, t)``, already sampled."""
+    """Evaluate the flat map along sampled trajectories.
+
+    ``position``, ``velocity``, ``acceleration`` and ``wind`` are in the ENU
+    frame, SI units, shaped ``(..., N, 3)`` and broadcast against each other;
+    ``wind`` is ``W(position, t)``, already sampled. ``t`` is only stored. No
+    limit is applied: C_L, bank and thrust are what the trajectory asks for,
+    whether or not the aircraft can deliver them.
+    """
     position, velocity, acceleration, wind = np.broadcast_arrays(
         *(np.asarray(x, dtype=float) for x in (position, velocity, acceleration, wind))
     )

@@ -1,10 +1,12 @@
+"""B-spline genomes, the soaring problem's scores, the optimizers and the reactive law."""
+
 import numpy as np
 import pytest
 
 from geneticwing.benchmarks import SCENARIOS
 from geneticwing.evolution import CMAES, RealGA, ZohdiGA
 from geneticwing.planning.local import single_start
-from geneticwing.policies import N_PARAMS, decode, lift_anchors, law_seeds, seed_theta, simulate_law
+from geneticwing.policies import N_PARAMS, decode, law_seeds, lift_anchors, seed_theta, simulate_law
 from geneticwing.soaring import INFEASIBLE_OFFSET, SoaringProblem
 from geneticwing.spline import ClampedBSpline
 
@@ -68,7 +70,9 @@ def test_optimizers_respect_the_budget_and_minimize(optimizer):
 
 def test_seeds_enter_the_first_population():
     target = np.full(4, 0.123)
-    result = RealGA(population=20).minimize(lambda x: np.sum((x - target) ** 2, axis=1), 4, 20, np.random.default_rng(0), target)
+    result = RealGA(population=20).minimize(
+        lambda x: np.sum((x - target) ** 2, axis=1), 4, 20, np.random.default_rng(0), target
+    )
     assert result.f == 0.0
 
 
@@ -97,7 +101,7 @@ def test_turn_radius_limit_matches_the_coordinated_turn_radius():
     t = np.linspace(0, 2 * np.pi / omega, n)
     p = np.stack([radius * np.cos(omega * t), radius * np.sin(omega * t), np.full(n, 200.0)], axis=-1)
     v = speed * np.stack([-np.sin(omega * t), np.cos(omega * t), np.zeros(n)], axis=-1)
-    a = -omega**2 * (p - [0.0, 0.0, 200.0])
+    a = -(omega**2) * (p - [0.0, 0.0, 200.0])
     base = SCENARIOS["S1"](0)
     s = flat_state(base.aircraft, t, p[None], v[None], a[None], np.zeros((1, n, 3)))
     loose = SoaringProblem(replace(base, turn_radius_min=0.9 * radius)).hinges(s)["turn_radius"]
@@ -117,3 +121,15 @@ def test_strip_teacher_adds_a_faster_orbit_seed(s1):
         assert quick["v_orbit"][0] > base["v_orbit"][0]
         assert quick["radius"][0] == base["radius"][0]
     assert theta[6] == 0.5  # the tuned law is not modified in place
+
+
+@pytest.mark.parametrize("optimizer", [RealGA(), ZohdiGA(), CMAES()])
+def test_same_seed_gives_the_same_search(optimizer):
+    def rastrigin(x):
+        u = 4.0 * (x - 0.4)
+        return np.sum(u**2 + 1.0 - np.cos(2.0 * np.pi * u), axis=1)
+
+    first, again, other = (optimizer.minimize(rastrigin, 6, 1000, np.random.default_rng(s)) for s in (0, 0, 1))
+    np.testing.assert_array_equal(first.x, again.x)
+    assert first.f == again.f and first.history == again.history
+    assert not np.array_equal(first.x, other.x)

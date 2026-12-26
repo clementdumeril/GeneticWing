@@ -2,6 +2,7 @@
 # Held-out check of the DAgger generator: the 20 km tasks 64..127, which no training step has seen
 # (the DAgger round recorded its states on tasks 0..63). Every pilot flies the same new tasks.
 #   bash slurm/heldout_xc.sh          (submits this script with the settings of slurm/config.sh)
+# Writes $DATA/dagger/crosscountry_heldout/.
 #SBATCH --job-name=gw-heldout
 #SBATCH --nodes=1
 #SBATCH --output=%x-%j.out

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]  # first version that reads an SPDX license expression
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,20 +8,74 @@ version = "0.1.0"
 description = "Evolutionary, flatness-based planning of energy-harvesting trajectories for fixed-wing UAVs"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Clément Dumeril"}]
+keywords = [
+    "fixed-wing UAV",
+    "soaring",
+    "trajectory planning",
+    "genetic algorithm",
+    "flow matching",
+    "differential flatness",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = [
-    "numpy>=1.26",
+    "numpy>=2.0",
     "scipy>=1.11",
     "matplotlib>=3.8",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "torch>=2.2"]
-student = ["torch>=2.2"]
+student = ["torch>=2.2"]                        # learned planners and every phase from 3 on
+nmpc = ["casadi>=3.6"]                          # geneticwing.nmpc, scenarios/nmpc_baseline.py
+render = ["pyvista>=0.48", "imageio", "pillow"]  # GIFs of scenarios/xc_render3d.py and weather_render3d.py
+dev = ["pytest>=8", "torch>=2.2", "ruff==0.17.6", "pre-commit>=4"]
+
+[project.urls]
+Homepage = "https://clementdumeril.github.io/GeneticWing/"
+Repository = "https://github.com/clementdumeril/GeneticWing"
+Documentation = "https://github.com/clementdumeril/GeneticWing/blob/main/docs/IMPLEMENTATION.md"
+Changelog = "https://github.com/clementdumeril/GeneticWing/blob/main/CHANGELOG.md"
+Issues = "https://github.com/clementdumeril/GeneticWing/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+geneticwing = ["py.typed"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+addopts = ["--strict-markers"]
+markers = [
+    "slow: takes several seconds or more; run by default, left out with -m 'not slow'",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["docs/pipeline"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "NPY", "RUF"]
+ignore = [
+    "B905",    # zip() without strict=
+    "RUF001",  # Greek letters and typographic signs in plot labels
+    "RUF002",
+    "RUF003",
+    "RUF005",  # list concatenation
+    "RUF046",  # int(round(x)): NumPy scalars are not Python ints
+]

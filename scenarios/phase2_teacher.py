@@ -16,7 +16,11 @@ same straight-flight seed and the same evaluation budget:
 * Law+NLP, Law+CMA-ES+NLP - the planners seeded with a genome fitted to the
                  law's flight (the fit itself is not counted in the budget)
 
-Run: ``python scenarios/phase2_teacher.py [--out results/phase2] [--workers 8]``
+Reads no file. Writes ``phase2_results.json`` (one row per run, genome
+included), ``phase2_summary.txt``, ``phase2_trajectories.png`` and
+``phase2_convergence.png`` in ``--out``.
+
+Run: ``python scenarios/phase2_teacher.py --out results/phase2 --workers 8``
 """
 
 from __future__ import annotations
@@ -32,14 +36,14 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from geneticwing.benchmarks import SCENARIOS  # noqa: E402
-from geneticwing.evolution import CMAES, RealGA, ZohdiGA  # noqa: E402
-from geneticwing.planning.local import multistart, single_start, solve_local  # noqa: E402
-from geneticwing.policies import simulate_law, tune_law  # noqa: E402
-from geneticwing.seeding import fit_genome  # noqa: E402
-from geneticwing.soaring import SoaringProblem  # noqa: E402
+from geneticwing.benchmarks import SCENARIOS
+from geneticwing.evolution import CMAES, RealGA, ZohdiGA
+from geneticwing.planning.local import multistart, single_start, solve_local
+from geneticwing.policies import simulate_law, tune_law
+from geneticwing.seeding import fit_genome
+from geneticwing.soaring import SoaringProblem
 
 BUDGET = 20_000
 LARGE_BUDGET = 100_000
@@ -143,7 +147,10 @@ def table(rows: list[dict]) -> str:
     lines = []
     for sc in SCENARIOS:
         lines.append(f"\n{sc}  (cost: 1 = level cruise on the motor, < 0 = net energy gain)")
-        lines.append(f"{'method':<16}{'mean cost':>10}{'best':>8}{'feasible':>10}{'alt gain (m)':>14}{'E_prop (Wh)':>13}{'time (s)':>10}")
+        lines.append(
+            f"{'method':<16}{'mean cost':>10}{'best':>8}{'feasible':>10}{'alt gain (m)':>14}"
+            f"{'E_prop (Wh)':>13}{'time (s)':>10}"
+        )
         for m in methods:
             rs = [r for r in rows if r["scenario"] == sc and r["method"] == m]
             if not rs:
@@ -191,7 +198,7 @@ def plot(rows: list[dict], out: Path) -> None:
             label = f"{m} ({r['cost']:.2f}{'' if r['feasible'] else ', infeasible'})"
             top.plot(s.position[0, :, 0], s.position[0, :, 1], label=label, lw=1.2)
             side.plot(s.t[0], s.position[0, :, 2], lw=1.2)
-        for c0, drift in lift_anchors(problem):
+        for c0, _ in lift_anchors(problem):
             top.plot(*c0, "k^", ms=8)
         top.plot(*problem.scenario.start[:2], "ko", ms=5)
         top.set(title=f"{problem.scenario.name}, instance 0", xlabel="x east (m)", ylabel="y north (m)", aspect="equal")
@@ -224,8 +231,8 @@ def plot(rows: list[dict], out: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--out", type=Path, default=Path("results/phase2"))
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
+    parser.add_argument("--out", type=Path, default=Path("results/phase2"), help="output folder")
+    parser.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -242,8 +249,11 @@ def main() -> None:
         jobs.sort(key=lambda j: ("100k" not in j[2], j[0] != "S2"))
         for row in pool.map(run_planner, jobs):
             rows.append(row)
-            print(f"[{time.perf_counter() - start:6.0f}s] {row['scenario']} #{row['instance']} {row['method']:<14} "
-                  f"cost={row['cost']:7.2f} feasible={row['feasible']}", flush=True)
+            print(
+                f"[{time.perf_counter() - start:6.0f}s] {row['scenario']} #{row['instance']} {row['method']:<14} "
+                f"cost={row['cost']:7.2f} feasible={row['feasible']}",
+                flush=True,
+            )
 
     (args.out / "phase2_results.json").write_text(json.dumps(rows, indent=1))
     summary = table(rows)

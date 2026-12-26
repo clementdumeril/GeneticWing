@@ -3,6 +3,8 @@
 #   collect - blind GA climbs on the training tasks, every climb plan recorded -> $DATA/dagger/collect/<day>/
 #   distill - the generator retrained on the family's GA solutions + those climbs -> $DATA/dagger/distill/
 #   fly     - the held-out tasks: blind generator, generator with the map, and the rules -> $DATA/dagger/test/<day>/
+# Submitted by slurm/weather_chain.sh. Needs $DATA/dataset.npz, $DATA/physics/command_vae_d16.pt,
+# $DATA/distill/ga_train.npz and data/weather/issoudun_<day>.npz.
 #SBATCH --job-name=gw-wdagger
 #SBATCH --nodes=1
 #SBATCH --output=%x-%j.out

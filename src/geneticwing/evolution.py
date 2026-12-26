@@ -14,27 +14,32 @@ population (every method receives the same ones).
 * :class:`CMAES` - covariance matrix adaptation (Hansen's tutorial, 2016),
   with box constraints handled by clipping the samples before evaluation and
   updating with the clipped points.
+
+Every draw comes from the ``rng`` given to ``minimize``: the same generator
+state, objective and settings give the same run.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 import numpy as np
 
-Objective = Callable[[np.ndarray], np.ndarray]
+Objective = Callable[[np.ndarray], np.ndarray]  # points (P, dim) in the unit box -> values (P,), lower is better
 
 
 @dataclass
 class OptimizationResult:
-    x: np.ndarray
-    f: float
+    x: np.ndarray  # best point seen, (dim,) in the unit box
+    f: float  # its objective value
     evaluations: int
     history: list[tuple[int, float]] = field(default_factory=list)  # (evaluations, best f so far)
 
 
 class _Tracker:
+    """Calls the objective, counts the evaluations and keeps the best point seen."""
+
     def __init__(self, objective: Objective, budget: int):
         self.objective, self.budget = objective, budget
         self.evaluations = 0
@@ -68,14 +73,28 @@ def _initial_population(n: int, dim: int, rng: np.random.Generator, seeds: np.nd
 
 @dataclass
 class RealGA:
+    """Real-coded GA. The larger an ``eta`` (distribution index), the closer children stay to their parents."""
+
     population: int = 100
-    elite: int = 2
-    crossover_rate: float = 0.9
+    elite: int = 2  # best points carried over unchanged
+    crossover_rate: float = 0.9  # per pair
     eta_crossover: float = 15.0
     eta_mutation: float = 20.0
-    mutation_rate: float | None = None  # default 1 / dim
+    mutation_rate: float | None = None  # per gene, default 1 / dim
 
-    def minimize(self, objective: Objective, dim: int, budget: int, rng: np.random.Generator, seeds=None):
+    def minimize(
+        self,
+        objective: Objective,
+        dim: int,
+        budget: int,
+        rng: np.random.Generator,
+        seeds: np.ndarray | None = None,
+    ) -> OptimizationResult:
+        """Run until the next generation would exceed ``budget`` evaluations.
+
+        The first population is always evaluated whole. ``seeds`` ``(n, dim)``
+        replace its first rows; the elite is not evaluated again.
+        """
         track = _Tracker(objective, budget)
         pm = self.mutation_rate or 1.0 / dim
         pop = _initial_population(self.population, dim, rng, seeds)
@@ -94,7 +113,8 @@ class RealGA:
             fit = np.concatenate([fit[elite], child_fit])
         return track.result()
 
-    def _sbx(self, p1, p2, rng):
+    def _sbx(self, p1: np.ndarray, p2: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Simulated binary crossover: one child per pair of rows of ``p1`` and ``p2``."""
         u = rng.uniform(size=p1.shape)
         eta = self.eta_crossover
         beta = np.where(u <= 0.5, (2 * u) ** (1 / (eta + 1)), (1 / (2 * (1 - u))) ** (1 / (eta + 1)))
@@ -105,7 +125,8 @@ class RealGA:
         apply = rng.uniform(size=(len(p1), 1)) < self.crossover_rate
         return np.clip(np.where(apply, child, p1), 0.0, 1.0)
 
-    def _mutate(self, x, rate, rng):
+    def _mutate(self, x: np.ndarray, rate: float, rng: np.random.Generator) -> np.ndarray:
+        """Polynomial mutation of each gene with probability ``rate``."""
         u = rng.uniform(size=x.shape)
         eta = self.eta_mutation
         delta = np.where(u < 0.5, (2 * u) ** (1 / (eta + 1)) - 1, 1 - (2 * (1 - u)) ** (1 / (eta + 1)))
@@ -115,10 +136,20 @@ class RealGA:
 
 @dataclass
 class ZohdiGA:
+    """Zohdi's scheme: each pair of parents has two children, and random strings fill the rest."""
+
     population: int = 100
     parents: int = 10  # kept each generation, bred pairwise
 
-    def minimize(self, objective: Objective, dim: int, budget: int, rng: np.random.Generator, seeds=None):
+    def minimize(
+        self,
+        objective: Objective,
+        dim: int,
+        budget: int,
+        rng: np.random.Generator,
+        seeds: np.ndarray | None = None,
+    ) -> OptimizationResult:
+        """As :meth:`RealGA.minimize`; the kept parents are not evaluated again."""
         if self.parents % 2:
             raise ValueError("parents must be even")
         track = _Tracker(objective, budget)
@@ -141,10 +172,24 @@ class ZohdiGA:
 
 @dataclass
 class CMAES:
-    population: int | None = None  # default 4 + 3 ln(dim)
-    sigma0: float = 0.3
+    """CMA-ES with a full covariance matrix, from the middle of the box or from the best seed."""
 
-    def minimize(self, objective: Objective, dim: int, budget: int, rng: np.random.Generator, seeds=None):
+    population: int | None = None  # default 4 + 3 ln(dim)
+    sigma0: float = 0.3  # initial step size, in units of the box
+
+    def minimize(
+        self,
+        objective: Objective,
+        dim: int,
+        budget: int,
+        rng: np.random.Generator,
+        seeds: np.ndarray | None = None,
+    ) -> OptimizationResult:
+        """Run until the next generation would exceed ``budget`` evaluations.
+
+        ``seeds`` ``(n, dim)`` are evaluated first, within the budget, and the
+        best one is the initial mean.
+        """
         n = dim
         lam = self.population or 4 + int(3 * np.log(n))
         mu = lam // 2

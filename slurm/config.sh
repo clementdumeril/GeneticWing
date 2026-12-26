@@ -1,5 +1,6 @@
-# GeneticWing on a Slurm cluster: the only file to edit.
-# Fill the values from the output of  bash slurm/check_cluster.sh  (run on a login node).
+# GeneticWing on a Slurm cluster: the only file to edit. Sourced by the submit scripts and by every job.
+# The account, partitions, QoS, module and scratch path are the author's: replace them on another cluster with
+# the output of  bash slurm/check_cluster.sh  (run on a login node). See slurm/README.md.
 
 # --- Account and partitions -------------------------------------------------
 ACCOUNT="ic_piml"
@@ -104,12 +105,12 @@ TIME_DAGGER="03:00:00"            # each step of `submit_all.sh dagger` (collect
 # in $WORK/phase3_weather: law -> teacher shards -> merge -> command VAE (d = 16) -> distill -> DAgger in
 # real weather (blind GA climbs on training tasks) -> redistill -> test flights on the held-out tasks.
 WEATHER_DAYS="2025-07-12 2025-08-02 2025-06-22"
-WEATHER_TEST_TASKS=48            # tasks 0..47 of each day: the test set (the qltus campaign flies the same)
+WEATHER_TEST_TASKS=48            # tasks 0..47 of each day: the test set
 WEATHER_COLLECT_FIRST=1000       # DAgger tasks 1000.. of each day: never tested on
 WEATHER_COLLECT_TASKS=24
 TIME_WEATHER_STEP="08:00:00"
 
-# --- 6-DOF check (sbatch ... slurm/sixdof.sbatch, PHASE3_NAME=phase3_weather) ---------
+# --- 6-DOF check (slurm/sixdof.sbatch: last job of advanced_plane_chain.sh, or alone) -----
 # The 80 test situations, each climb planned with the point mass and flown by the point mass and by the
 # rigid-body SB-XC (scenarios/sixdof_compare.py). A 6-DOF minute costs about 15 s of one core.
 SIXDOF_COUNT=80

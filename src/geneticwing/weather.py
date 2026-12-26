@@ -35,12 +35,14 @@ API = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 SITES = {"issoudun": (46.89, 2.04)}  # Issoudun-Le Fay gliding centre, flat country in the Centre region of France
 LEVELS = (975, 950, 925, 900, 850, 800, 700)
 G, CP, RHO = 9.81, 1005.0, 1.15
-ICON_VARS = ["sensible_heat_flux", "temperature_2m", "dew_point_2m", "cloud_cover_low", "precipitation"] + [
-    f"{name}_{level}hPa" for level in LEVELS for name in ("temperature", "geopotential_height")
-] + [f"{name}_925hPa" for name in ("wind_speed", "wind_direction")]
+ICON_VARS = (
+    ["sensible_heat_flux", "temperature_2m", "dew_point_2m", "cloud_cover_low", "precipitation"]
+    + [f"{name}_{level}hPa" for level in LEVELS for name in ("temperature", "geopotential_height")]
+    + [f"{name}_925hPa" for name in ("wind_speed", "wind_direction")]
+)
 
 
-def _get(params: dict, tries: int = 6) -> list[dict]:
+def _get(params: dict[str, str], tries: int = 6) -> list[dict]:
     """One API request; the free tier allows about 600 location-variable calls a minute, so wait and retry."""
     query = "&".join(f"{k}={v}" for k, v in params.items())
     for k in range(tries):
@@ -55,9 +57,22 @@ def _get(params: dict, tries: int = 6) -> list[dict]:
     raise RuntimeError("unreachable")
 
 
-def fetch_day(site: str, date: str, box_km=(40.0, 30.0), step_km: float = 2.5, hours=(8, 19),
-              cache: Path = Path("data/weather")) -> Path:
-    """Download the forecast fields of ``date`` on a grid ``box_km`` (east, north) centred on ``site``."""
+def fetch_day(
+    site: str,
+    date: str,
+    box_km: tuple[float, float] = (40.0, 30.0),
+    step_km: float = 2.5,
+    hours: tuple[int, int] = (8, 19),
+    cache: Path = Path("data/weather"),
+) -> Path:
+    """Download the forecast fields of ``date`` on a grid ``box_km`` (east, north) centred on ``site``.
+
+    ``site`` is a key of :data:`SITES`, ``date`` an ISO date (2025-07-12), ``hours`` the first and last hour kept,
+    in Paris time. Returns the path of ``<cache>/<site>_<date>.npz``: ``x``, ``y`` (m east and north of the site),
+    ``hours``, the ICON-D2 fields of :data:`ICON_VARS` ``(hours, y, x)`` in the API's names and units, the ground's
+    ``elevation (y, x)`` and the GFS boundary-layer height at the site ``(hours,)``. A file already there is
+    returned as it is, whatever its grid and hours.
+    """
     out = cache / f"{site}_{date}.npz"
     if out.exists():
         return out
@@ -69,32 +84,61 @@ def fetch_day(site: str, date: str, box_km=(40.0, 30.0), step_km: float = 2.5, h
     pts = [(la, lo) for la in lat for lo in lon]
     fields: dict[str, list] = {}
     for k in range(0, len(pts), 50):
-        chunk = pts[k:k + 50]
-        common = {"latitude": ",".join(f"{p[0]:.4f}" for p in chunk), "longitude": ",".join(f"{p[1]:.4f}" for p in chunk),
-                  "start_date": date, "end_date": date, "timezone": "Europe%2FParis"}
+        chunk = pts[k : k + 50]
+        common = {
+            "latitude": ",".join(f"{p[0]:.4f}" for p in chunk),
+            "longitude": ",".join(f"{p[1]:.4f}" for p in chunk),
+            "start_date": date,
+            "end_date": date,
+            "timezone": "Europe%2FParis",
+        }
         for a in _get(common | {"hourly": ",".join(ICON_VARS), "models": "icon_d2"}):
             fields.setdefault("elevation", []).append(a["elevation"])
             for name in ICON_VARS:
-                fields.setdefault(name, []).append(a["hourly"][name][hours[0]:hours[1] + 1])
+                fields.setdefault(name, []).append(a["hourly"][name][hours[0] : hours[1] + 1])
         time.sleep(20.0)
     # GFS boundary-layer height at the site only (0.25 deg grid), to check the parcel method.
-    gfs = _get({"latitude": f"{lat0:.4f}", "longitude": f"{lon0:.4f}", "start_date": date, "end_date": date,
-                "timezone": "Europe%2FParis", "hourly": "boundary_layer_height", "models": "gfs_seamless"})[0]
+    gfs = _get(
+        {
+            "latitude": f"{lat0:.4f}",
+            "longitude": f"{lon0:.4f}",
+            "start_date": date,
+            "end_date": date,
+            "timezone": "Europe%2FParis",
+            "hourly": "boundary_layer_height",
+            "models": "gfs_seamless",
+        }
+    )[0]
     shape = (len(y), len(x), hours[1] - hours[0] + 1)
     elevation = np.array(fields.pop("elevation"), dtype=float).reshape(shape[:2])
     arrays = {k: np.moveaxis(np.array(v, dtype=float).reshape(shape), -1, 0) for k, v in fields.items()}
     arrays["elevation"] = elevation
-    arrays["gfs_boundary_layer_height"] = np.array(gfs["hourly"]["boundary_layer_height"][hours[0]:hours[1] + 1], float)
+    arrays["gfs_boundary_layer_height"] = np.array(
+        gfs["hourly"]["boundary_layer_height"][hours[0] : hours[1] + 1], float
+    )
     cache.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(out, x=x * 1e3, y=y * 1e3, hours=np.arange(hours[0], hours[1] + 1), lat0=lat0, lon0=lon0,
-                        site=site, date=date, **arrays)
+    np.savez_compressed(
+        out,
+        x=x * 1e3,
+        y=y * 1e3,
+        hours=np.arange(hours[0], hours[1] + 1),
+        lat0=lat0,
+        lon0=lon0,
+        site=site,
+        date=date,
+        **arrays,
+    )
     return out
 
 
-def parcel_top(t2: np.ndarray, z_ground: np.ndarray, temps: np.ndarray, heights: np.ndarray, excess: float = 1.0):
+def parcel_top(
+    t2: np.ndarray, z_ground: np.ndarray, temps: np.ndarray, heights: np.ndarray, excess: float = 1.0
+) -> np.ndarray:
     """Height above ground where a parcel at ``t2 + excess`` lifted on the dry adiabat meets the sounding.
 
-    ``temps`` and ``heights`` are (levels, ...) in deg C and m above sea level, ordered by pressure.
+    ``temps`` and ``heights`` are (levels, ...) in deg C and m above sea level, from the ground up; ``t2`` (deg C)
+    and ``z_ground`` (m above sea level) have the trailing shape. 0 where they do not meet within
+    the levels.
     """
     top = np.full(t2.shape, np.nan)
     for k in range(temps.shape[0] - 1):
@@ -127,6 +171,7 @@ class ConvectiveDay:
 
     @classmethod
     def load(cls, path: Path) -> ConvectiveDay:
+        """The day of a file saved by :func:`fetch_day`: z_i, w*, cloud base and wind computed from its fields."""
         d = np.load(path)
         heat = -d["sensible_heat_flux"]  # ICON's flux is negative when the ground heats the air
         temps = np.stack([d[f"temperature_{lv}hPa"] for lv in LEVELS])
@@ -139,12 +184,27 @@ class ConvectiveDay:
         speed = d["wind_speed_925hPa"] / 3.6
         towards = np.radians(d["wind_direction_925hPa"] + 180.0)  # direction the wind blows to
         wind = np.stack([speed * np.sin(towards), speed * np.cos(towards)], axis=-1)
-        return cls(str(d["site"]), str(d["date"]), d["x"], d["y"], d["hours"], heat, z_i,
-                   d["gfs_boundary_layer_height"], w_star, 125.0 * (t2 - d["dew_point_2m"]), wind,
-                   d["cloud_cover_low"], d["precipitation"])
+        return cls(
+            str(d["site"]),
+            str(d["date"]),
+            d["x"],
+            d["y"],
+            d["hours"],
+            heat,
+            z_i,
+            d["gfs_boundary_layer_height"],
+            w_star,
+            125.0 * (t2 - d["dew_point_2m"]),
+            wind,
+            d["cloud_cover_low"],
+            d["precipitation"],
+        )
 
-    def at(self, field: np.ndarray, hour: float, x, y) -> np.ndarray:
-        """Bilinear in space, linear in time; ``x``, ``y`` in m from the site, clipped to the grid."""
+    def at(self, field: np.ndarray, hour: float, x: np.ndarray | float, y: np.ndarray | float) -> np.ndarray:
+        """``field`` (one of the day's, ``(hours, y, x)`` or ``(hours, y, x, 2)``) at a local ``hour`` and points.
+
+        Bilinear in space, linear in time; ``x``, ``y`` in m from the site, clipped to the grid, as the hour.
+        """
         x = np.clip(np.asarray(x, float), self.x[0], self.x[-1])
         y = np.clip(np.asarray(y, float), self.y[0], self.y[-1])
         h = float(np.clip(hour, self.hours[0], self.hours[-1]))
@@ -157,8 +217,12 @@ class ConvectiveDay:
 
         def plane(f):
             u_, v_ = (u[..., None], v[..., None]) if f.ndim == 3 else (u, v)
-            return ((1 - u_) * (1 - v_) * f[j, i] + u_ * (1 - v_) * f[j, i + 1]
-                    + (1 - u_) * v_ * f[j + 1, i] + u_ * v_ * f[j + 1, i + 1])
+            return (
+                (1 - u_) * (1 - v_) * f[j, i]
+                + u_ * (1 - v_) * f[j, i + 1]
+                + (1 - u_) * v_ * f[j + 1, i]
+                + u_ * v_ * f[j + 1, i + 1]
+            )
 
         return (1 - s) * plane(field[k]) + s * plane(field[k + 1])
 
@@ -168,7 +232,7 @@ class ConvectiveDay:
 _r2 = allen_radius  # kept for scenarios/weather_view.py
 
 
-def envelope(s):
+def envelope(s: np.ndarray | float) -> np.ndarray:
     """Strength through a thermal's life, ``s`` from 0 (birth) to 1 (death): a fifth to grow, a fifth to fade."""
     s = np.asarray(s, float)
     return np.clip(np.minimum(s, 1.0 - s) / 0.2, 0.0, 1.0) * ((s >= 0.0) & (s <= 1.0))
@@ -182,16 +246,17 @@ class LivingThermalField(ThermalField):
     births: tuple[float, ...] = ()
     lives: tuple[float, ...] = ()
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         super().__post_init__()
         object.__setattr__(self, "_b", np.asarray(self.births, float))
         object.__setattr__(self, "_l", np.asarray(self.lives, float))
         object.__setattr__(self, "_alive_cache", {})
 
-    def gain(self, t):
+    def gain(self, t: np.ndarray | float) -> np.ndarray:
+        """Strength of each thermal at time ``t`` (..., 1), from 0 to 1: its :func:`envelope`."""
         return envelope((t - self._b) / self._l)
 
-    def _local(self, t: float, xy) -> ThermalField:
+    def _local(self, t: float, xy: np.ndarray) -> LivingThermalField:
         """The thermals alive at ``t`` that can reach the 1 km cell around ``xy`` (one subset per 20 s bucket and
         cell, reused step after step: a flight evaluates a few dozen thermals, not the tens of thousands of the day)."""
         cell, span = 1000.0, 20.0
@@ -208,13 +273,14 @@ class LivingThermalField(ThermalField):
             pad = cell / np.sqrt(2.0) + 0.2 * self._zi + np.hypot(self._d[:, 0], self._d[:, 1]) * 0.5 * span + 1.0
             near = np.hypot(cx - (ix + 0.5) * cell, cy - (iy + 0.5) * cell) < pad
             idx = np.nonzero(near & (self._b < hi) & (self._b + self._l > lo))[0]
-            cached = LivingThermalField(tuple(self.thermals[i] for i in idx), births=tuple(self._b[idx]),
-                                        lives=tuple(self._l[idx]))
+            cached = LivingThermalField(
+                tuple(self.thermals[i] for i in idx), births=tuple(self._b[idx]), lives=tuple(self._l[idx])
+            )
             object.__setattr__(cached, "_alive_cache", None)
             self._alive_cache[key] = cached
         return cached
 
-    def __call__(self, position, t=0.0):
+    def __call__(self, position: np.ndarray, t: np.ndarray | float = 0.0) -> np.ndarray:
         if self._alive_cache is not None and np.ndim(t) == 0 and np.ndim(position) == 1:  # the aircraft, one instant
             cached = self._local(float(t), position)
             return cached(position, t) if cached.thermals else np.zeros(3)
@@ -227,7 +293,7 @@ class LivingThermalField(ThermalField):
         out = np.zeros(pos.shape)
         reach = 0.2 * self._zi  # Allen's profile is zero beyond 2 r2 < 0.2 z_i
         for k in range(0, len(pos), 1024):
-            p, tk = pos[k:k + 1024], times[k:k + 1024]
+            p, tk = pos[k : k + 1024], times[k : k + 1024]
             alive = np.nonzero((self._b < tk.max()) & (self._b + self._l > tk.min()))[0]
             if alive.size == 0:
                 continue
@@ -238,58 +304,80 @@ class LivingThermalField(ThermalField):
             if near.size == 0:
                 continue
             idx = alive[near]
-            w = allen_updraft(r[:, near], p[:, 2:3], self._w[idx], self._zi[idx]) \
-                * envelope((tk[:, None] - self._b[idx]) / self._l[idx])
-            out[k:k + 1024, 2] = w.sum(axis=-1)
+            w = allen_updraft(r[:, near], p[:, 2:3], self._w[idx], self._zi[idx]) * envelope(
+                (tk[:, None] - self._b[idx]) / self._l[idx]
+            )
+            out[k : k + 1024, 2] = w.sum(axis=-1)
         return out.reshape(shape)
 
 
 @dataclass(frozen=True)
 class SinkField(WindField):
+    """The air sinking between the thermals (:class:`~geneticwing.wind.thermal.EnvironmentSink`)."""
+
     sink: EnvironmentSink
 
-    def __call__(self, position, t=0.0):
+    def __call__(self, position: np.ndarray, t: np.ndarray | float = 0.0) -> np.ndarray:
         return self.sink(position, t)
 
 
 @dataclass(frozen=True)
 class WeatherXCTask(XCTask):
-    """A cross-country task in the thermals of a real day (see :func:`weather_task`)."""
+    """A cross-country task in the thermals of a real day (see :func:`weather_task`).
 
-    births: tuple[float, ...] = ()
-    lives: tuple[float, ...] = ()
+    Its frame is turned so that the goal is on +x: :meth:`to_map` gives the
+    position over the real place.
+    """
+
+    births: tuple[float, ...] = ()  # s, on the flight's clock, one per thermal
+    lives: tuple[float, ...] = ()  # s
     sink: EnvironmentSink | None = None
     origin: tuple[float, float] = (0.0, 0.0)  # m, the start in the map frame (east, north from the site)
     bearing: float = 0.0  # rad, direction of the goal in the map frame, from east, counter-clockwise
-    start_hour: float = 12.0
+    start_hour: float = 12.0  # local hour at t = 0
 
     @property
     def air(self) -> WindField:
+        """The real air: the mean wind, the living thermals and the sink between them."""
         air = UniformWind((self.wind[0], self.wind[1], 0.0)) + LivingThermalField(
-            self.thermals, births=self.births, lives=self.lives)
+            self.thermals, births=self.births, lives=self.lives
+        )
         return air if self.sink is None else air + SinkField(self.sink)
 
-    def thermal_at(self, i, t):
+    def thermal_at(self, i: int, t: float) -> Thermal | None:
+        """Thermal ``i`` with its strength at time ``t`` (None below a tenth of its full strength)."""
         g = float(envelope((t - self.births[i]) / self.lives[i]))
         return None if g < 0.1 else replace(self.thermals[i], w_star=self.thermals[i].w_star * g)
 
-    def to_map(self, q):
-        """Task frame (start at 0, goal on +x) to the map frame of the weather grid (east, north from the site)."""
+    def to_map(self, q: np.ndarray) -> np.ndarray:
+        """Points ``(..., 2)``, m, from the task frame (start at 0, goal on +x) to the map frame of the weather grid
+        (east, north from the site)."""
         c, s = np.cos(self.bearing), np.sin(self.bearing)
         q = np.asarray(q, float)
-        return np.stack([self.origin[0] + c * q[..., 0] - s * q[..., 1],
-                         self.origin[1] + s * q[..., 0] + c * q[..., 1]], axis=-1)
+        return np.stack(
+            [self.origin[0] + c * q[..., 0] - s * q[..., 1], self.origin[1] + s * q[..., 0] + c * q[..., 1]], axis=-1
+        )
 
 
-def weather_task(day: ConvectiveDay, instance: int, distance: float = 20_000.0, hours=(11.0, 14.5),
-                 lifetime=(300.0, 1800.0), spread: float = 0.25, margin: float = 3_000.0, z_ceiling: float = 600.0):
+def weather_task(
+    day: ConvectiveDay,
+    instance: int,
+    distance: float = 20_000.0,
+    hours: tuple[float, float] = (11.0, 14.5),
+    lifetime: tuple[float, float] = (300.0, 1800.0),
+    spread: float = 0.25,
+    margin: float = 3_000.0,
+    z_ceiling: float = 600.0,
+) -> WeatherXCTask:
     """Randomized task on a real day: a route of ``distance`` m inside the weather grid, started between ``hours``.
 
     The thermals form a Poisson process in space and time whose density follows Allen's Eq. (20) with the local
     z_i; each lives ``lifetime`` s (uniform, Allen's 5 to 30 min), grows and fades (:func:`envelope`), and has
     the local w* at its birth times a log-normal factor of ``spread``. They drift with the mean 925 hPa wind of
     the area; between them the air sinks to return their mass flux (:class:`EnvironmentSink`). The aircraft
-    flies in the lowest ``z_ceiling`` m, a small UAV's band, not up to the cloud base.
+    flies in the lowest ``z_ceiling`` m, a small UAV's band, not up to the cloud base. The thermals cover the
+    route and ``margin`` m beyond its ends (1 km more on its sides). ``instance`` seeds the draw: the same day
+    and instance give the same task.
     """
     rng = np.random.default_rng(90_000 + instance)
     start_hour = float(rng.uniform(*hours))
@@ -322,8 +410,10 @@ def weather_task(day: ConvectiveDay, instance: int, distance: float = 20_000.0, 
     hours_grid = np.linspace(start_hour + t0 / 3600.0, start_hour + t1 / 3600.0, 8)
     qx, qy = np.meshgrid(np.linspace(x0, x1, 25), np.linspace(y0, y1, 9))
     pts = to_map(np.stack([qx, qy], -1))
-    n_max = max(float(thermal_density(np.maximum(day.at(day.z_i, h, pts[..., 0], pts[..., 1]), 300.0)).max())
-                for h in hours_grid)
+    n_max = max(
+        float(thermal_density(np.maximum(day.at(day.z_i, h, pts[..., 0], pts[..., 1]), 300.0)).max())
+        for h in hours_grid
+    )
     count = rng.poisson(n_max * (x1 - x0) * (y1 - y0) * (t1 - t0) / mean_life)
     q = np.column_stack([rng.uniform(x0, x1, count), rng.uniform(y0, y1, count)])
     tb = rng.uniform(t0, t1, count)
@@ -337,14 +427,32 @@ def weather_task(day: ConvectiveDay, instance: int, distance: float = 20_000.0, 
             continue
         life = float(rng.uniform(*lifetime))
         drift_center = q[k] - np.array(wind) * tb[k]  # where it would have been at t = 0
-        thermals.append(Thermal(center=(float(drift_center[0]), float(drift_center[1])),
-                                w_star=w_star * float(np.exp(spread * rng.standard_normal())), z_i=z_i, drift=wind))
+        thermals.append(
+            Thermal(
+                center=(float(drift_center[0]), float(drift_center[1])),
+                w_star=w_star * float(np.exp(spread * rng.standard_normal())),
+                z_i=z_i,
+                drift=wind,
+            )
+        )
         births.append(float(tb[k]))
         lives.append(life)
     zi_mean = float(day.at(day.z_i, mid, *to_map(np.array([distance / 2, 0.0]))))
     ws_mean = float(day.at(day.w_star, mid, *to_map(np.array([distance / 2, 0.0]))))
     sink = EnvironmentSink(float(thermal_density(max(zi_mean, 300.0))), ws_mean, zi_mean)
-    return WeatherXCTask(name=f"{day.site} {day.date} #{instance}", start=(0.0, 0.0, float(rng.uniform(250.0, 350.0))),
-                heading_deg=90.0, goal=(distance, 0.0), wind=wind, thermals=tuple(thermals), time_limit=time_limit,
-                z_ceiling=z_ceiling, births=tuple(births), lives=tuple(lives), sink=sink,
-                origin=(float(origin[0]), float(origin[1])), bearing=bearing, start_hour=start_hour)
+    return WeatherXCTask(
+        name=f"{day.site} {day.date} #{instance}",
+        start=(0.0, 0.0, float(rng.uniform(250.0, 350.0))),
+        heading_deg=90.0,
+        goal=(distance, 0.0),
+        wind=wind,
+        thermals=tuple(thermals),
+        time_limit=time_limit,
+        z_ceiling=z_ceiling,
+        births=tuple(births),
+        lives=tuple(lives),
+        sink=sink,
+        origin=(float(origin[0]), float(origin[1])),
+        bearing=bearing,
+        start_hour=start_hour,
+    )

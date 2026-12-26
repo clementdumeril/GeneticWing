@@ -2,6 +2,7 @@
 # Cross-country tasks in the thermals of real days (geneticwing.weather): routes over Issoudun on three days
 # of summer 2025, thermals from the archived ICON-D2 forecast with Allen's profile, born and dying in flight.
 #   bash slurm/weather_xc.sh          (submits this script with the settings of slurm/config.sh)
+# WEATHER_TASKS sets the tasks per day (default 32). Writes $DATA/dagger/weather/<day>/.
 #SBATCH --job-name=gw-weather
 #SBATCH --nodes=1
 #SBATCH --output=%x-%j.out

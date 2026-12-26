@@ -6,6 +6,8 @@ constraints = the KS-aggregated hinge functions (feasible when <= 0).
 Gradients come from forward finite differences, evaluated as ONE batch of
 ``dim + 1`` genomes, which is what makes SLSQP affordable here. Every
 genome evaluated counts against the same budget as the evolutionary methods.
+
+Genomes are normalized, each gene in [0, 1] (:meth:`~geneticwing.soaring.SoaringProblem.decode`).
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ _FD_STEP = 1e-4
 
 
 class _BudgetExhausted(Exception):
-    pass
+    """Stops SLSQP from inside a callback once the evaluation budget is spent."""
 
 
 class _BatchedModel:
@@ -30,7 +32,7 @@ class _BatchedModel:
     lazily, the first time they are requested at a point.
     """
 
-    def __init__(self, problem: SoaringProblem, budget: int):
+    def __init__(self, problem: SoaringProblem, budget: int) -> None:
         self.problem, self.budget = problem, budget
         self.evaluations = 0
         self._key, self._values, self._gradients = None, None, None
@@ -41,7 +43,7 @@ class _BatchedModel:
             raise _BudgetExhausted
         self.evaluations += n
 
-    def _point(self, x: np.ndarray):
+    def _point(self, x: np.ndarray) -> tuple[float, np.ndarray]:
         key = x.tobytes()
         if key != self._key:
             self._spend(1)
@@ -51,7 +53,7 @@ class _BatchedModel:
             self._key, self._values, self._gradients = key, (ev.cost[0], ev.constraints[0]), None
         return self._values
 
-    def _grad(self, x: np.ndarray):
+    def _grad(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         f0, g0 = self._point(x)
         if self._gradients is None:
             self._spend(x.size)
@@ -60,23 +62,28 @@ class _BatchedModel:
             self._gradients = ((ev.cost - f0) / steps, ((ev.constraints - g0) / steps[:, None]).T)
         return self._gradients
 
-    def fun(self, x):
+    def fun(self, x: np.ndarray) -> float:
+        """Normalized net energy."""
         return self._point(x)[0]
 
-    def grad(self, x):
+    def grad(self, x: np.ndarray) -> np.ndarray:
+        """Gradient of :meth:`fun`, ``(dim,)``."""
         return self._grad(x)[0]
 
-    def cons(self, x):
+    def cons(self, x: np.ndarray) -> np.ndarray:
+        """Constraints ``(C,)`` with SLSQP's sign: feasible when >= 0."""
         return -self._point(x)[1]
 
-    def cons_jac(self, x):
+    def cons_jac(self, x: np.ndarray) -> np.ndarray:
+        """Jacobian of :meth:`cons`, ``(C, dim)``."""
         return -self._grad(x)[1]
 
 
 def solve_local(
     problem: SoaringProblem, x0: np.ndarray, budget: int, max_iterations: int = 500
 ) -> tuple[OptimizationResult, int]:
-    """One SLSQP run from ``x0``. Returns the best genome seen and the evaluations spent."""
+    """One SLSQP run from ``x0``. Returns the best genome seen (Deb's rule, not the last iterate) and the
+    evaluations spent, at most ``budget``."""
     model = _BatchedModel(problem, budget)
     try:
         minimize(
@@ -97,7 +104,9 @@ def solve_local(
 def multistart(
     problem: SoaringProblem, budget: int, rng: np.random.Generator, seeds: np.ndarray | None = None
 ) -> OptimizationResult:
-    """SLSQP restarted from the seeds, then from random genomes, until the budget is spent."""
+    """SLSQP restarted from the seeds, then from random genomes, until the budget is spent.
+
+    ``seeds``: genomes ``(S, dim)``. A run gets at most a quarter of the budget, or 40 gradients if that is more."""
     starts = [] if seeds is None else list(np.atleast_2d(seeds))
     spent, best, history = 0, None, []
     per_run = max(40 * (problem.dim + 1), budget // 4)
@@ -112,8 +121,12 @@ def multistart(
     return best
 
 
-def single_start(problem: SoaringProblem, budget: int, rng=None, seeds=None) -> OptimizationResult:
-    """The ARPL-style baseline: one local solve from the straight-glide genome."""
+def single_start(
+    problem: SoaringProblem, budget: int, rng: np.random.Generator | None = None, seeds: np.ndarray | None = None
+) -> OptimizationResult:
+    """The ARPL-style baseline: one local solve from the straight-glide genome, or from the first of ``seeds``.
+
+    ``rng`` is unused: it is there for the common signature of the optimizers."""
     x0 = problem.straight_genome() if seeds is None else np.atleast_2d(seeds)[0]
     run, used = solve_local(problem, x0, budget)
     run.history = [(used, run.f)]
@@ -121,4 +134,5 @@ def single_start(problem: SoaringProblem, budget: int, rng=None, seeds=None) -> 
 
 
 def is_feasible(fitness: float) -> bool:
+    """Whether a fitness of Deb's ranking key belongs to a feasible genome."""
     return fitness < INFEASIBLE_OFFSET

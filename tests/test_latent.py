@@ -1,7 +1,11 @@
+"""The conditional VAE: reconstruction, fine-tuning, files, and the search in its latent space."""
+
 import numpy as np
+import pytest
+import torch
 
 from geneticwing.benchmarks import heading_frame_context, s1_family
-from geneticwing.latent import LATENT_BOX, ConditionalVAE, latent_search, to_box, to_latent
+from geneticwing.latent import LATENT_BOX, ConditionalVAE, context_dim_of, latent_search, to_box, to_latent
 from geneticwing.soaring import SoaringProblem
 
 
@@ -10,6 +14,7 @@ def test_box_and_latent_maps_are_inverse():
     np.testing.assert_allclose(to_latent(to_box(z)), z)
 
 
+@pytest.mark.slow
 def test_vae_reconstructs_low_dimensional_data():
     # Genomes generated from 2 hidden factors and the context: a 2-d latent suffices.
     rng = np.random.default_rng(0)
@@ -44,3 +49,26 @@ def test_latent_search_returns_a_valid_genome():
     assert np.all((result.genome >= 0) & (result.genome <= 1))
     assert result.search.evaluations <= 200
     assert np.isfinite(result.fitness)
+
+
+def test_a_saved_vae_encodes_and_decodes_the_same(tmp_path):
+    """Written as phase3_physics writes the command VAE, rebuilt as the later scenarios rebuild it."""
+    rng = np.random.default_rng(2)
+    g, c = rng.uniform(size=(80, 12)), rng.normal(size=(80, 7))  # 7 context terms: the weather family
+    vae = ConditionalVAE(12, 7, latent_dim=3, width=32, depth=2, beta=0.05, device="cpu")
+    vae.fit(g, c, steps=20)
+    torch.save({**vae.state(), "platform": "sbxc"}, tmp_path / "vae.pt")
+
+    state = torch.load(tmp_path / "vae.pt", weights_only=False, map_location="cpu")
+    config = state["config"]
+    assert context_dim_of(state) == 7
+    loaded = ConditionalVAE(
+        config["dim"], context_dim_of(state), config["latent_dim"], 32, 2, config["beta"], seed=1, device="cpu"
+    ).load(state)
+    assert (loaded.dim, loaded.context_dim, loaded.latent_dim, loaded.beta) == (12, 7, 3, 0.05)
+    z = rng.standard_normal((5, 3))
+    np.testing.assert_array_equal(loaded.encode(g[:5], c[:5]), vae.encode(g[:5], c[:5]))
+    np.testing.assert_array_equal(loaded.decode(z, c[0]), vae.decode(z, c[0]))
+
+    del config["context_dim"]  # files written before the weather family do not have it
+    assert context_dim_of(state) == 7

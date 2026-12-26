@@ -28,18 +28,23 @@ aircraft arrives with more energy than it left with.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from geneticwing.aircraft import Aircraft, SBXC_APPROX
+from geneticwing.aircraft import SBXC_APPROX, Aircraft
 from geneticwing.benchmarks import MOTOR_THRUST
 from geneticwing.flatness import FlatState, flat_state
 from geneticwing.simulation import aerodynamic_acceleration, rk4_step
 from geneticwing.soaring import GoalMission, LoiterMission, SoaringProblem, SoaringScenario
 from geneticwing.strip import StripWing, protected_cl, sbxc_wing, turn_loads
-from geneticwing.wind.base import CompositeWind, UniformWind, WindField
+from geneticwing.wind.base import UniformWind, WindField
 from geneticwing.wind.thermal import _GAUSSIAN_DISK_MEAN, Thermal
+
+if TYPE_CHECKING:
+    from geneticwing.closedloop import Flight, Planner
 
 EFFICIENCY = 0.5  # propulsive efficiency, as the soaring problems
 
@@ -51,7 +56,7 @@ class ThermalField(WindField):
 
     thermals: tuple[Thermal, ...]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         th = self.thermals
         f = lambda xs: np.array(xs, dtype=float)  # noqa: E731
         object.__setattr__(self, "_c", f([x.center for x in th]).reshape(-1, 2))
@@ -60,7 +65,7 @@ class ThermalField(WindField):
         object.__setattr__(self, "_zi", f([x.z_i for x in th]))
         object.__setattr__(self, "_sink", f([x.environment_sink for x in th]))
 
-    def __call__(self, position, t=0.0):
+    def __call__(self, position: np.ndarray, t: np.ndarray | float = 0.0) -> np.ndarray:
         position = np.asarray(position, dtype=float)
         t = np.broadcast_to(np.asarray(t, dtype=float), position.shape[:-1])[..., None]
         z = position[..., 2][..., None]
@@ -83,6 +88,13 @@ class ThermalField(WindField):
 
 @dataclass(frozen=True)
 class XCTask:
+    """A cross-country task: start, goal, wind and thermals, in one frame (m; x and y horizontal, z up).
+
+    Compass headings take +y as north, so the frame of :func:`xc_family` is ENU
+    with the goal due east. The clock starts at the start of the flight, and
+    the thermals' centres are given at that time.
+    """
+
     name: str
     start: tuple[float, float, float]
     heading_deg: float  # compass heading at the start (toward the goal)
@@ -100,6 +112,7 @@ class XCTask:
 
     @property
     def air(self) -> WindField:
+        """The real air: the wind plus every thermal (built anew at each access: keep it in a loop)."""
         return UniformWind((self.wind[0], self.wind[1], 0.0)) + ThermalField(self.thermals)
 
     def thermal_at(self, i: int, t: float) -> Thermal | None:
@@ -108,12 +121,11 @@ class XCTask:
 
     @property
     def distance(self) -> float:
+        """Horizontal distance from the start to the goal, m."""
         return float(np.hypot(self.goal[0] - self.start[0], self.goal[1] - self.start[1]))
 
 
-def xc_family(
-    instance: int, distance: float = 20_000.0, density: float = 1.0, corridor: float = 2_000.0
-) -> XCTask:
+def xc_family(instance: int, distance: float = 20_000.0, density: float = 1.0, corridor: float = 2_000.0) -> XCTask:
     """Randomized task: goal ``distance`` m east of the start, thermals in a corridor around the route.
 
     Thermals: a Poisson field of ``density`` per km^2 over the corridor (``corridor`` m wide,
@@ -126,8 +138,11 @@ def xc_family(
     x0, x1 = -500.0, distance + 500.0
     n = rng.poisson(density * (x1 - x0) * corridor / 1e6)
     thermals = tuple(
-        Thermal(center=(float(rng.uniform(x0, x1)), float(rng.uniform(-corridor / 2, corridor / 2))),
-                w_star=float(rng.uniform(1.2, 2.8)), drift=wind)
+        Thermal(
+            center=(float(rng.uniform(x0, x1)), float(rng.uniform(-corridor / 2, corridor / 2))),
+            w_star=float(rng.uniform(1.2, 2.8)),
+            drift=wind,
+        )
         for _ in range(n)
     )
     return XCTask(
@@ -143,17 +158,24 @@ def xc_family(
 
 # -- polar helpers --------------------------------------------------------------------------
 def stall_speed(ac: Aircraft, cl_fraction: float = 0.9, bank: float = 0.0) -> float:
+    """Airspeed (m/s) at ``cl_fraction`` of C_L max in a level turn banked ``bank`` rad."""
     return float(np.sqrt(2.0 * ac.weight / (ac.rho * ac.wing_area * cl_fraction * ac.cl_max * np.cos(bank))))
 
 
 def speed_to_fly(ac: Aircraft, macready: float, air_vertical: float = 0.0) -> float:
-    """MacCready speed-to-fly: the airspeed minimizing ``(sink(V) - w + M) / V`` (time per metre, climbs included)."""
+    """MacCready speed-to-fly: the airspeed minimizing ``(sink(V) - w + M) / V`` (time per metre, climbs included).
+
+    ``macready`` is the setting ``M`` and ``air_vertical`` the vertical air
+    velocity ``w`` (positive up), all in m/s. Searched between 1.15 times the
+    stall speed (at 0.9 C_L max) and 22 m/s.
+    """
     speeds = np.linspace(1.15 * stall_speed(ac), 22.0, 300)
     return float(speeds[np.argmin((ac.nominal_sink_rate(speeds) - air_vertical + macready) / speeds)])
 
 
 def expected_climb(ac: Aircraft, thermal: Thermal, z: float, orbit_speed: float, bank_deg: float = 30.0) -> float:
-    """Rough climb rate circling in ``thermal`` at altitude ``z``: mean core updraft minus the circling sink."""
+    """Rough climb rate (m/s) circling in ``thermal`` at altitude ``z``: 0.6 times the peak updraft, minus the sink
+    of the glider at ``orbit_speed`` and ``bank_deg``."""
     return float(0.6 * thermal.peak_updraft(z) - ac.nominal_sink_rate(orbit_speed, np.radians(bank_deg)))
 
 
@@ -178,14 +200,24 @@ class Autopilot:
 class Guidance:
     """What the pilot asks for at one instant."""
 
-    course_rate: float  # rad/s, ground-track turn rate
+    course_rate: float  # rad/s, ground-track turn rate, positive counter-clockwise (a left turn)
     v_ref: float  # m/s, airspeed to hold
     motor: bool = False  # climb on the motor toward ``z_target``
-    z_target: float = 0.0
+    z_target: float = 0.0  # m
 
 
-def _flat_commands(ac, t, p, v, w, guidance: Guidance, ap: Autopilot, task: XCTask):
-    """Guidance -> lift coefficient, bank and thrust through the flat map (as :func:`simulate_law`)."""
+def _flat_commands(
+    ac: Aircraft,
+    t: float,
+    p: np.ndarray,
+    v: np.ndarray,
+    w: np.ndarray,
+    guidance: Guidance,
+    ap: Autopilot,
+    task: XCTask,
+) -> tuple[float, float, float, float]:
+    """Guidance -> C_L, bank (rad) and thrust (N) through the flat map, as :func:`geneticwing.policies.simulate_law`;
+    the current airspeed (m/s) is returned too."""
     v_air = v - w
     airspeed = float(np.linalg.norm(v_air))
     ground_speed = max(float(np.hypot(v[0], v[1])), 1.0)
@@ -194,8 +226,13 @@ def _flat_commands(ac, t, p, v, w, guidance: Guidance, ap: Autopilot, task: XCTa
     if guidance.motor:
         vz_cmd = max(vz_cmd, float(np.clip(0.2 * (guidance.z_target - p[2]), 0.0, ap.motor_climb_max)))
     track = v[:2] / ground_speed
-    a_cmd = np.array([-ground_speed * guidance.course_rate * track[1], ground_speed * guidance.course_rate * track[0],
-                      ap.k_vertical * (vz_cmd - v[2])])
+    a_cmd = np.array(
+        [
+            -ground_speed * guidance.course_rate * track[1],
+            ground_speed * guidance.course_rate * track[0],
+            ap.k_vertical * (vz_cmd - v[2]),
+        ]
+    )
     if guidance.motor:  # the motor holds the airspeed; gliding, the airspeed is traded with height
         a_cmd += ap.k_speed * (guidance.v_ref - airspeed) * v_air / max(airspeed, 1.0)
     c = flat_state(ac, t, p, v, a_cmd, w)
@@ -205,6 +242,8 @@ def _flat_commands(ac, t, p, v, w, guidance: Guidance, ap: Autopilot, task: XCTa
 
 @dataclass
 class XCFlight:
+    """A flown task: the trajectory, the energy score and what the pilot did."""
+
     state: FlatState  # (1, N) samples, the whole flight
     arrived: bool
     duration: float  # s
@@ -212,28 +251,54 @@ class XCFlight:
     stored: float  # J, weight x change of specific energy
     cost: float  # see the module docstring
     speed_kmh: float  # cross-country speed (distance made good toward the goal / time)
-    violated: list[str]
-    stalled: bool
+    violated: list[str]  # flight constraints exceeded by more than 0.1 % of their scale (the goal is `arrived`)
+    stalled: bool  # mean C_L or a wing section beyond its stall limit at some point
     modes: np.ndarray  # per sample: 0 glide, 1 climb, 2 motor, 3 final glide
-    targets: np.ndarray  # per sample: index of the thermal aimed at (-1 = the goal)
-    climbs: list[dict]  # one entry per climb: thermal, start/end time and altitude
+    # Per sample: index of the thermal aimed at (-1 = the goal, -2 = the thermal a blind pilot has found).
+    targets: np.ndarray
+    # One entry per climb: thermal (index as in `targets`), t0 and t1 (s), z0 and z1 (m), its start and end.
+    climbs: list[dict]
 
 
 def reference_energy(task: XCTask) -> float:
-    """Battery energy of flying the task's distance on the motor at the best lift-to-drag speed."""
+    """Battery energy (J) of flying the task's distance on the motor at the best lift-to-drag speed."""
     ac = task.aircraft
     return ac.weight / ac.max_glide_ratio * task.distance / EFFICIENCY
 
 
-def score_flight(task: XCTask, t, p, v, a, modes, targets, climbs, arrived) -> XCFlight:
+def score_flight(
+    task: XCTask,
+    t: np.ndarray,
+    p: np.ndarray,
+    v: np.ndarray,
+    a: np.ndarray,
+    modes: Sequence[int],
+    targets: Sequence[int],
+    climbs: list[dict],
+    arrived: bool,
+) -> XCFlight:
+    """Score a flight in the task's real air: energy (module docstring), constraints and stall.
+
+    ``t (N,)`` in s from the start; ``p``, ``v`` (ground-relative) and ``a``
+    ``(N, 3)`` in the task's frame; ``modes``, ``targets`` and ``climbs`` as in
+    :class:`XCFlight`.
+    """
     ac = task.aircraft
     air = task.air
     w = air(p, t)
     s = flat_state(ac, t[None], p[None], v[None], a[None], w[None])
     scenario = SoaringScenario(
-        name=task.name, aircraft=ac, wind=air, start=task.start, heading_deg=task.heading_deg,
-        airspeed=task.airspeed, horizon=float(t[-1]), mission=GoalMission(task.goal, task.goal_radius),
-        thrust_max=task.thrust_max, strip_wing=task.strip_wing, z_min=30.0,
+        name=task.name,
+        aircraft=ac,
+        wind=air,
+        start=task.start,
+        heading_deg=task.heading_deg,
+        airspeed=task.airspeed,
+        horizon=float(t[-1]),
+        mission=GoalMission(task.goal, task.goal_radius),
+        thrust_max=task.thrust_max,
+        strip_wing=task.strip_wing,
+        z_min=30.0,
     )
     problem = SoaringProblem(scenario)
     ev = problem.score(s)
@@ -247,10 +312,18 @@ def score_flight(task: XCTask, t, p, v, a, modes, targets, climbs, arrived) -> X
     goal = np.asarray(task.goal)
     made_good = np.linalg.norm(goal - np.asarray(task.start[:2])) - np.linalg.norm(goal - p[-1, :2])
     return XCFlight(
-        state=s, arrived=arrived, duration=float(t[-1]), battery=battery, stored=stored,
+        state=s,
+        arrived=arrived,
+        duration=float(t[-1]),
+        battery=battery,
+        stored=stored,
         cost=(battery - stored / EFFICIENCY) / reference_energy(task),
         speed_kmh=3.6 * float(made_good) / float(t[-1]),
-        violated=violated, stalled=stalled, modes=np.asarray(modes), targets=np.asarray(targets), climbs=climbs,
+        violated=violated,
+        stalled=stalled,
+        modes=np.asarray(modes),
+        targets=np.asarray(targets),
+        climbs=climbs,
     )
 
 
@@ -277,10 +350,11 @@ class MacCreadyPilot:
     # 2.3 m/s made good where 3.5 m/s was needed), and nothing else tells the tactician it will not make it.
     deadline_margin: float | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
+        """Forget the last flight: :func:`fly_xc` calls it at the start of every task."""
         self.mode, self.target, self.visited, self.climb_start = "glide", None, set(), None
         self._checked = -1e9
         self.history = []  # (t, z) while climbing
@@ -301,10 +375,11 @@ class MacCreadyPilot:
 
     # Where the pilot believes a thermal is (the forecast); a subclass can make it wrong.
     def thermal_center(self, task: XCTask, i: int, t: float) -> np.ndarray:
+        """Believed centre ``(2,)`` of thermal ``i`` at time ``t``, m."""
         th = task.thermals[i]
         return np.asarray(th.center) + np.asarray(th.drift) * t
 
-    def _glide_ratio(self, task, v_air):
+    def _glide_ratio(self, task: XCTask, v_air: float) -> float:
         ac = task.aircraft
         return v_air / ac.nominal_sink_rate(v_air)
 
@@ -334,8 +409,10 @@ class MacCreadyPilot:
             ground = np.sqrt(max(v_fg**2 - cross**2, 0.0)) + along
         return ground > 0.0 and to_goal < self._glide_ratio(task, v_fg) * ground / v_fg * height
 
-    def choose_target(self, task: XCTask, t: float, p: np.ndarray, powered: bool = False):
+    def choose_target(self, task: XCTask, t: float, p: np.ndarray, powered: bool = False) -> int:
         """Next target: the goal if a final glide is safe, else the most useful reachable thermal.
+
+        Returns the thermal's index, or -1 for the goal, which is also the answer when no thermal is in reach.
 
         ``powered``: the motor is running and holds the height, so a thermal is in reach whatever the glide costs.
         """
@@ -393,14 +470,26 @@ class MacCreadyPilot:
         return -1 if best is None else best
 
     def guidance(self, task: XCTask, t: float, p: np.ndarray, v: np.ndarray, w: np.ndarray) -> Guidance:
+        """One step of the pilot, at time ``t`` (s from the start): both levels, tactician first.
+
+        ``p`` (m), ``v`` (m/s, ground-relative) and ``w`` (m/s, the air's velocity at ``p``) are ``(3,)`` in the
+        task's frame. The call updates the pilot's state (mode, target, climbs).
+        """
         ac = task.aircraft
         if self.target is None:
             self.target = self.choose_target(task, t, p)
         if not self.late and self.behind_schedule(task, t, p):
             self.late = True  # out of time for soaring: motor on toward the goal, leaving any climb
             if self.mode == "climb":
-                self.climbs.append({"thermal": self.target, "t0": self.climb_start[0], "z0": self.climb_start[1],
-                                    "t1": t, "z1": float(p[2])})
+                self.climbs.append(
+                    {
+                        "thermal": self.target,
+                        "t0": self.climb_start[0],
+                        "z0": self.climb_start[1],
+                        "t1": t,
+                        "z1": float(p[2]),
+                    }
+                )
                 self.visited.add(self.target)
             self.mode, self.target = "glide", -1
         if self.late:  # above floor + 80 m the motor only holds the airspeed in the descent: it costs ~nothing
@@ -430,21 +519,32 @@ class MacCreadyPilot:
             rate = (self.history[-1][1] - self.history[0][1]) / max(self.history[-1][0] - self.history[0][0], 1e-6)
             settled = t - self.climb_start[0] > self.climb_window
             if p[2] >= task.z_ceiling or (settled and rate < self.macready) or t > task.time_limit - 60.0:
-                self.climbs.append({"thermal": self.target, "t0": self.climb_start[0], "z0": self.climb_start[1],
-                                    "t1": t, "z1": float(p[2])})
+                self.climbs.append(
+                    {
+                        "thermal": self.target,
+                        "t0": self.climb_start[0],
+                        "z0": self.climb_start[1],
+                        "t1": t,
+                        "z1": float(p[2]),
+                    }
+                )
                 self.visited.add(self.target)
                 self.mode, self.target = "glide", self.choose_target(task, t, p)
                 return self.guidance(task, t, p, v, w)
             lam = 1.0  # counter-clockwise
             theta = np.arctan2(rel[1], rel[0])
-            course_cmd = theta + lam * (np.pi / 2 + np.arctan(self.k_orbit * (d - self.orbit_radius) / self.orbit_radius))
+            course_cmd = theta + lam * (
+                np.pi / 2 + np.arctan(self.k_orbit * (d - self.orbit_radius) / self.orbit_radius)
+            )
             rate_cmd = self.k_course * _wrap(course_cmd - course) + lam * ground_speed / self.orbit_radius
-            return Guidance(rate_cmd, self.orbit_speed_factor * ac.min_drag_airspeed, self.motor_on, task.z_floor + 80.0)
+            return Guidance(
+                rate_cmd, self.orbit_speed_factor * ac.min_drag_airspeed, self.motor_on, task.z_floor + 80.0
+            )
 
         if self.target != -1 and t - getattr(self, "_checked", -1e9) > 10.0:  # final glide now safe?
             self._checked = t
             # (wind-aware: only a safe final glide counts; -1 also means "no thermal in reach")
-            if (self.final_glide_ok(task, p) if self.wind_aware else self.choose_target(task, t, p) == -1):
+            if self.final_glide_ok(task, p) if self.wind_aware else self.choose_target(task, t, p) == -1:
                 self.target, aim = -1, goal
         elif self.wind_aware and self.motor_on and not self.late and t - getattr(self, "_checked", -1e9) > 10.0:
             self._checked = t  # low on the motor toward the goal: take a thermal as soon as one is in reach
@@ -462,17 +562,24 @@ class MacCreadyPilot:
 
     @property
     def mode_code(self) -> int:
+        """The current mode as in :class:`XCFlight`: 0 glide, 1 climb, 2 motor, 3 final glide."""
         if self.motor_on:
             return 2
         return {"glide": 3 if self.target == -1 else 0, "climb": 1}[self.mode]
 
 
-def _wrap(angle):
+def _wrap(angle: float) -> float:
+    """``angle`` (rad) brought to [-pi, pi)."""
     return (angle + np.pi) % (2.0 * np.pi) - np.pi
 
 
 def fly_xc(task: XCTask, pilot: MacCreadyPilot, dt: float = 0.1, autopilot: Autopilot = Autopilot()) -> XCFlight:
-    """Fly ``task`` with ``pilot`` until the goal or the time limit (point mass, RK4, attitude loops)."""
+    """Fly ``task`` with ``pilot`` until the goal or the time limit (point mass, RK4, attitude loops).
+
+    The pilot is asked for a :class:`Guidance` every ``dt`` seconds, except that
+    a :class:`PlannedClimbPilot` flies its climbs in blocks of its own. A flight
+    also ends, short of the goal, below 5 m.
+    """
     ac, air = task.aircraft, task.air
     pilot.reset()
     pilot.climbs = []
@@ -538,17 +645,25 @@ def fly_xc(task: XCTask, pilot: MacCreadyPilot, dt: float = 0.1, autopilot: Auto
         p, v = p_next, v_next
         t += dt
     if pilot.mode == "climb":
-        pilot.climbs.append({"thermal": pilot.target, "t0": pilot.climb_start[0], "z0": pilot.climb_start[1],
-                             "t1": ts[-1], "z1": float(ps[-1][2])})
-    return score_flight(task, np.array(ts), np.array(ps), np.array(vs), np.array(accs), modes, targets,
-                        pilot.climbs, arrived)
+        pilot.climbs.append(
+            {
+                "thermal": pilot.target,
+                "t0": pilot.climb_start[0],
+                "z0": pilot.climb_start[1],
+                "t1": ts[-1],
+                "z1": float(ps[-1][2]),
+            }
+        )
+    return score_flight(
+        task, np.array(ts), np.array(ps), np.array(vs), np.array(accs), modes, targets, pilot.climbs, arrived
+    )
 
 
 @dataclass
 class MotorPilot(MacCreadyPilot):
     """Baseline: straight to the goal on the motor, holding the start altitude at the best lift-to-drag speed."""
 
-    def guidance(self, task, t, p, v, w):
+    def guidance(self, task: XCTask, t: float, p: np.ndarray, v: np.ndarray, w: np.ndarray) -> Guidance:
         self.target, self.motor_on, self.mode = -1, True, "glide"
         goal = np.asarray(task.goal)
         bearing = np.arctan2(goal[1] - p[1], goal[0] - p[0])
@@ -571,18 +686,33 @@ class PlannedClimbPilot(MacCreadyPilot):
     decides to stay (the block climbed at least ``macready``) or to leave.
     """
 
-    planner: object = None
-    block: float = 60.0
-    replan_every: float | None = None
+    planner: Planner | None = None
+    block: float = 60.0  # s
+    replan_every: float | None = None  # s; None = one plan per block
     seed: int = 0
     motor_in_climbs: bool = True  # False: the climbs are pure soaring (give the planner a motorless simulator too)
     inner_wing_protection: float | None = None  # the climbs' autopilot protects the inner wing (see Autopilot)
 
-    def reset(self):
+    def reset(self) -> None:
         super().reset()
         self.rng = np.random.default_rng(self.seed)
 
-    def fly_block(self, task, t, p, v, a, cl, bank, thrust):
+    def fly_block(
+        self,
+        task: XCTask,
+        t: float,
+        p: np.ndarray,
+        v: np.ndarray,
+        a: np.ndarray,
+        cl: float,
+        bank: float,
+        thrust: float,
+    ) -> Flight:
+        """Fly the next ``block`` seconds of the climb from the state at time ``t``.
+
+        State in the task's frame: ``p``, ``v`` (ground-relative), ``a``, C_L, ``bank`` (rad) and ``thrust`` (N).
+        The returned flight's clock starts at ``t``; :func:`fly_xc` cuts it where it reaches the ceiling.
+        """
         from geneticwing.closedloop import LoopConfig, Shifted, exact_belief, fly_closed_loop
 
         ac = task.aircraft
@@ -591,23 +721,47 @@ class PlannedClimbPilot(MacCreadyPilot):
         wind = UniformWind((task.wind[0], task.wind[1], 0.0))
         v_air = np.asarray(v) - task.air(np.asarray(p), t)
         situation = SoaringScenario(
-            name="XC climb", aircraft=ac, wind=wind + Thermal(center=center, w_star=th.w_star, z_i=th.z_i, drift=th.drift),
-            start=tuple(float(x) for x in p), heading_deg=float(np.degrees(np.arctan2(v_air[0], v_air[1])) % 360.0),
-            airspeed=float(np.linalg.norm(v_air)), horizon=self.block, mission=LoiterMission(center, 300.0, drift=tuple(th.drift)),
-            thrust_max=task.thrust_max if self.motor_in_climbs else 0.0, n_control=32, strip_wing=task.strip_wing,
+            name="XC climb",
+            aircraft=ac,
+            wind=wind + Thermal(center=center, w_star=th.w_star, z_i=th.z_i, drift=th.drift),
+            start=tuple(float(x) for x in p),
+            heading_deg=float(np.degrees(np.arctan2(v_air[0], v_air[1])) % 360.0),
+            airspeed=float(np.linalg.norm(v_air)),
+            horizon=self.block,
+            mission=LoiterMission(center, 300.0, drift=tuple(th.drift)),
+            thrust_max=task.thrust_max if self.motor_in_climbs else 0.0,
+            n_control=32,
+            strip_wing=task.strip_wing,
         )
         span = min(self.block, task.time_limit - t)
-        loop = LoopConfig(duration=max(span, 1.0), replan_every=self.replan_every,
-                          inner_wing_protection=self.inner_wing_protection)
+        loop = LoopConfig(
+            duration=max(span, 1.0), replan_every=self.replan_every, inner_wing_protection=self.inner_wing_protection
+        )
         if not self.motor_in_climbs:
             loop = replace(loop, tracker=replace(loop.tracker, powered=False))
-        return fly_closed_loop(situation, Shifted(task.air, t), exact_belief(situation), self.planner, loop, self.rng,
-                               initial=(v, a, cl, bank, thrust))
+        return fly_closed_loop(
+            situation,
+            Shifted(task.air, t),
+            exact_belief(situation),
+            self.planner,
+            loop,
+            self.rng,
+            initial=(v, a, cl, bank, thrust),
+        )
 
-    def after_block(self, task, t, p, z0, duration):
+    def after_block(self, task: XCTask, t: float, p: np.ndarray, z0: float, duration: float) -> None:
+        """Stay in the thermal or leave it, ``p`` being reached at ``t`` after a block of ``duration`` s begun at
+        altitude ``z0``."""
         rate = (float(p[2]) - z0) / max(duration, 1e-6)
         if p[2] >= task.z_ceiling or rate < self.macready or t > task.time_limit - 60.0:
-            self.climbs.append({"thermal": self.target, "t0": self.climb_start[0], "z0": self.climb_start[1],
-                                "t1": t, "z1": float(p[2])})
+            self.climbs.append(
+                {
+                    "thermal": self.target,
+                    "t0": self.climb_start[0],
+                    "z0": self.climb_start[1],
+                    "t1": t,
+                    "z1": float(p[2]),
+                }
+            )
             self.visited.add(self.target)
             self.mode, self.target = "glide", self.choose_target(task, t, p)

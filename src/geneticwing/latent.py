@@ -12,6 +12,10 @@ The retraining loop of ``scenarios/phase3_latent.py`` follows data-driven encodi
 (Gaier, Asteroth and Mouret, GECCO 2020) and weighted retraining (Tripp et al.,
 NeurIPS 2020): better solutions found in the latent space replace the
 teacher's, and the VAE is retrained on them.
+
+The same class encodes flight commands instead of genomes in
+:mod:`geneticwing.physvae`. The searches draw only from the ``rng`` they are
+given; for the training, see :meth:`ConditionalVAE.fit`.
 """
 
 from __future__ import annotations
@@ -21,7 +25,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from torch import nn
 
 from geneticwing.evolution import CMAES, OptimizationResult, RealGA
 from geneticwing.planning.local import solve_local
@@ -32,6 +35,16 @@ LATENT_BOX = 3.0  # the search covers z in [-3, 3]^d, i.e. +-3 prior standard de
 
 
 class ConditionalVAE:
+    """Conditional beta-VAE over unit-box vectors ``(dim,)`` (genomes or commands), given a context.
+
+    The encoder maps (vector, context) to the mean and log-variance of ``z``
+    ``(latent_dim,)``, the decoder maps (``z``, context) back; both are MLPs of
+    ``depth`` hidden layers of ``width`` units. Vectors are standardized with the
+    training mean and spread; contexts are used as given (already normalized by
+    :mod:`geneticwing.benchmarks`). ``seed`` seeds PyTorch's global generator,
+    which draws the initial weights.
+    """
+
     def __init__(
         self,
         dim: int,
@@ -50,11 +63,35 @@ class ConditionalVAE:
         self.latent_dim, self.dim, self.beta, self.context_dim = latent_dim, dim, beta, context_dim
         self.scaler: Standardizer | None = None
 
-    def parameters(self):
+    def parameters(self) -> list[torch.nn.Parameter]:
         return list(self.encoder.parameters()) + list(self.decoder.parameters())
 
-    def fit(self, genomes, contexts, weights=None, steps=20_000, batch=256, lr=1e-3, seed=0) -> TrainingLog:
-        """Weighted beta-VAE training; reuses the current weights when called again (fine-tuning)."""
+    def fit(
+        self,
+        genomes: np.ndarray,
+        contexts: np.ndarray,
+        weights: np.ndarray | None = None,
+        steps: int = 20_000,
+        batch: int = 256,
+        lr: float = 1e-3,
+        seed: int = 0,
+    ) -> TrainingLog:
+        """Weighted beta-VAE training; reuses the current weights when called again (fine-tuning).
+
+        ``genomes`` ``(n, dim)`` in the unit box, ``contexts`` ``(n, context_dim)``.
+        ``weights`` ``(n,)`` are the relative odds of drawing each row in a
+        batch (None: uniform). The standardization is the first call's.
+
+        Loss, averaged over the batch: squared reconstruction error summed over
+        the standardized genes, plus ``beta`` times the KL divergence to the unit
+        Gaussian summed over the latent dimensions. AdamW, with a cosine schedule
+        from ``lr`` to 0.
+
+        ``seed`` drives the batches only. The noise on ``z`` comes from PyTorch's
+        global generator, seeded by the constructor: a run is repeated by building
+        the VAE and fitting it right away, on the same kind of device, and a later
+        fine-tuning also depends on what drew from that generator in between.
+        """
         if self.scaler is None:
             self.scaler = Standardizer.fit(genomes)
         x_all = torch.as_tensor(self.scaler.forward(genomes), dtype=torch.float32, device=self.device)
@@ -82,6 +119,7 @@ class ConditionalVAE:
 
     @torch.no_grad()
     def encode(self, genomes: np.ndarray, contexts: np.ndarray) -> np.ndarray:
+        """Posterior means ``(P, latent_dim)`` of ``(P, dim)`` vectors, each with its context ``(P, context_dim)``."""
         x = torch.as_tensor(self.scaler.forward(np.atleast_2d(genomes)), dtype=torch.float32, device=self.device)
         c = torch.as_tensor(np.atleast_2d(contexts), dtype=torch.float32, device=self.device)
         mu, _ = self.encoder(torch.cat([x, c], dim=-1)).chunk(2, dim=-1)
@@ -95,14 +133,22 @@ class ConditionalVAE:
         return self.scaler.inverse(self.decoder(torch.cat([z, c], dim=-1)).cpu().numpy())
 
     def state(self) -> dict:
+        """What is saved: ``encoder`` and ``decoder`` (state dicts, on the VAE's device), ``scaler`` (mean, std)
+        and ``config`` (``latent_dim``, ``dim``, ``beta``, ``context_dim``). ``width`` and ``depth`` are not in it."""
         return {
             "encoder": self.encoder.state_dict(),
             "decoder": self.decoder.state_dict(),
             "scaler": (self.scaler.mean, self.scaler.std),
-            "config": {"latent_dim": self.latent_dim, "dim": self.dim, "beta": self.beta, "context_dim": self.context_dim},
+            "config": {
+                "latent_dim": self.latent_dim,
+                "dim": self.dim,
+                "beta": self.beta,
+                "context_dim": self.context_dim,
+            },
         }
 
-    def load(self, state: dict) -> "ConditionalVAE":
+    def load(self, state: dict) -> ConditionalVAE:
+        """Take the weights and scaler of :meth:`state`; the VAE must be built with the training's sizes."""
         self.encoder.load_state_dict(state["encoder"])
         self.decoder.load_state_dict(state["decoder"])
         self.scaler = Standardizer(*state["scaler"])
@@ -121,14 +167,15 @@ def to_latent(x: np.ndarray) -> np.ndarray:
 
 
 def to_box(z: np.ndarray) -> np.ndarray:
+    """Inverse of :func:`to_latent`, clipped to the box."""
     return np.clip((np.asarray(z) / LATENT_BOX + 1.0) / 2.0, 0.0, 1.0)
 
 
 @dataclass
 class LatentResult:
     genome: np.ndarray  # best decoded (then polished) genome
-    fitness: float
-    search: OptimizationResult
+    fitness: float  # Deb ranking key of that genome (geneticwing.soaring), lower is better
+    search: OptimizationResult  # the latent search before polishing; its x is in the optimizer's box
 
 
 def latent_search(
@@ -141,12 +188,17 @@ def latent_search(
     optimizer: str = "GA",
     nlp_budget: int = 0,
 ) -> LatentResult:
-    """GA (or CMA-ES) over the latent space for one situation, then optional NLP polishing."""
+    """GA (or CMA-ES) over the latent space for one situation, then optional NLP polishing.
 
-    def decode(x):
+    ``budget`` counts genomes evaluated by the search and ``nlp_budget`` those
+    of the polishing (0: none). ``seeds_z`` ``(n, latent_dim)`` are latent
+    vectors to start from. ``optimizer`` is ``"GA"``; any other value is CMA-ES.
+    """
+
+    def decode(x: np.ndarray) -> np.ndarray:
         return smooth_genomes(vae.decode(to_latent(x), context))
 
-    def objective(x):
+    def objective(x: np.ndarray) -> np.ndarray:
         return problem.evaluate(decode(x)).fitness
 
     seeds = None if seeds_z is None else to_box(seeds_z)

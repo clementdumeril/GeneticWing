@@ -1,2 +1,14 @@
+# Text is stored with LF; the checkout follows core.autocrlf.
+* text=auto
+
+# Run on Linux, also from a Windows checkout.
 *.sh text eol=lf
 *.sbatch text eol=lf
+Makefile text eol=lf
+
+*.png binary
+*.jpg binary
+*.gif binary
+*.pdf binary
+*.npz binary
+*.pt binary

@@ -33,7 +33,10 @@ _FT = 0.3048
 
 
 def dryden_scales(altitude: float, w20: float) -> tuple[np.ndarray, np.ndarray]:
-    """Length scales ``(L_u, L_v, L_w)`` in m and intensities ``(s_u, s_v, s_w)`` in m/s."""
+    """Length scales ``(L_u, L_v, L_w)`` in m and intensities ``(s_u, s_v, s_w)`` in m/s.
+
+    ``altitude`` is in m above ground, clipped to the model's 10 to 1000 ft; ``w20`` in m/s.
+    """
     h_ft = float(np.clip(altitude / _FT, 10.0, 1000.0))
     denom = 0.177 + 0.000823 * h_ft
     l_w = h_ft * _FT
@@ -45,6 +48,12 @@ def dryden_scales(altitude: float, w20: float) -> tuple[np.ndarray, np.ndarray]:
 
 @dataclass(frozen=True)
 class DrydenTurbulence(WindField):
+    """One frozen realization of Dryden gusts (zero mean), drawn from ``seed`` at construction.
+
+    The gust depends on time only, not on position: ``u`` along ``heading_deg``,
+    ``v`` to its left, ``w`` up. Times outside the record take its first or last value.
+    """
+
     duration: float  # s
     airspeed: float  # m/s, nominal, sets the temporal scale L / V
     altitude: float  # m, nominal
@@ -76,7 +85,7 @@ class DrydenTurbulence(WindField):
         object.__setattr__(self, "_t", t)
         object.__setattr__(self, "_gusts", gusts)
 
-    def __call__(self, position, t=0.0):
+    def __call__(self, position: np.ndarray, t: np.ndarray | float = 0.0) -> np.ndarray:
         position = np.asarray(position, dtype=float)
         t = np.broadcast_to(np.asarray(t, dtype=float), position.shape[:-1])
         u, v, w = (np.interp(t, self._t, self._gusts[:, i]) for i in range(3))

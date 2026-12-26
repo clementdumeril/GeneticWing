@@ -1,6 +1,8 @@
 # Implementation details
 
-Detail moved out of the top-level README. Phase-by-phase results and every table: [`RESULTS.md`](RESULTS.md).
+What each part of the code does and how the chain came about. Every result: [`RESULTS.md`](RESULTS.md). How to run it
+again: [`REPRODUCING.md`](REPRODUCING.md). The networks: [`MODEL_CARD.md`](MODEL_CARD.md). The data:
+[`DATASET_CARD.md`](DATASET_CARD.md).
 
 ## Planning core
 
@@ -14,17 +16,47 @@ the states the GA met in flight.
 
 ## Components
 
-| Component | Path | What it is |
-| --- | --- | --- |
-| Flat planning core | `src/geneticwing/bernstein.py`, `spline.py`, `flatness.py`, `energy.py` | Bernstein and B-spline trajectories, flat map to airspeed, C_L, bank, load factor and thrust, specific energy, netto variometer |
-| Aircraft and wind | `aircraft.py`, `strip.py`, `wind/` | point-mass polar (Stratosurfer, SB-XC), strip-theory wing with inner-wing stall and aileron drag, thermals (Allen scaling), ridge lift, Dryden turbulence |
-| Simulators | `simulation.py`, `torchsim.py`, `closedloop.py` | RK4 closed-loop point-mass flight with path tracker and attitude lag; batched NumPy and PyTorch twins; replanning in turbulence with a wrong belief |
-| Teachers and baselines | `evolution.py`, `planning/`, `policies.py`, `soaring.py`, `benchmarks.py` | real-coded GA, Zohdi-style GA, CMA-ES, SLSQP NLP, reactive orbit law tuned offline, scenarios S0 to S3 |
-| Learned planners | `student.py`, `latent.py`, `physvae.py` | flow matching and regression students, position VAE, command VAE with simulator decoder, latent GA |
-| Cross-country | `crosscountry.py` | 20 km tasks in a field of drifting thermals, MacCready tactician, planned climbs |
-| Studies | `scenarios/` | one script per phase (`s0_glide.py` to `phase6_distill.py`), figures, 3D viewers |
-| Cluster pipeline | `slurm/` | `submit_all.sh` chains teacher shards, merge, training and studies |
-| Tests | `tests/` | 69 tests |
+Modules of `src/geneticwing/`. Frame: ENU, z up; SI units; wind is the velocity of the air; arrays are `(..., N, 3)`,
+so a population is evaluated in one call.
+
+| Module | What it is |
+| --- | --- |
+| **Trajectories** | |
+| `bernstein.py` | Bernstein polynomial segments and chains, derivatives, batch evaluation |
+| `spline.py` | clamped B-splines, a smooth chain of Bernstein pieces |
+| `flatness.py` | flat map: trajectory and wind to airspeed, C_L, bank, load factor and required thrust |
+| `energy.py` | specific energy and netto variometer |
+| **Aircraft** | |
+| `aircraft.py` | point mass with a parabolic polar; Stratosurfer and SB-XC (estimated) |
+| `strip.py` | strip-theory wing in a turn: inner-wing stall, aileron authority and drag, C_L protection |
+| `sixdof.py` | 6-DOF rigid body with the aerodynamics of PX4's Advanced Plane or estimates for the SB-XC, and its autopilot |
+| `gzplane.py` | PX4's Advanced Plane as Gazebo flies it (aerodynamics, propeller, servos), many aircraft at once |
+| `gzplant.py` | `gzplane.py` flown by the autopilot of `sixdof.py` inside the closed loop |
+| **Air** | |
+| `wind/base.py` | wind field interface, uniform wind, sums of fields |
+| `wind/thermal.py` | drifting thermals: Gaussian core or Allen's profile, sinking air between them |
+| `wind/ridge.py` | ridge lift, potential flow over a cylinder |
+| `wind/turbulence.py` | Dryden turbulence |
+| `weather.py` | thermals and 20 km tasks drawn from the archived forecast of a real day |
+| **Problems and simulators** | |
+| `soaring.py` | genome, energy cost, constraints and feasibility ranking of a soaring problem |
+| `benchmarks.py` | scenarios S1 to S3, the randomized S1 and weather families, their context vector, the aircraft platforms |
+| `simulation.py` | RK4 point-mass flight with a path tracker and an attitude lag |
+| `torchsim.py` | flight of bounded commands, batched: PyTorch (differentiable) and its NumPy twin |
+| `closedloop.py` | plans flown in turbulence with a wrong belief, replanned from the state reached; the planners used in flight |
+| `crosscountry.py` | 20 km tasks through a thermal field, MacCready tactician, planned climbs |
+| `blind.py` | cross-country pilots without a thermal map: variometer and Kalman filter |
+| **Teacher and baselines** | |
+| `evolution.py` | real-coded GA, GA of T. Zohdi's course, CMA-ES |
+| `policies.py` | reactive orbit law with 10 parameters, tuned offline |
+| `seeding.py` | genome fitted to any flight, to seed the planners |
+| `planning/glide.py` | SLSQP planner of an unpowered glide (scenario S0) |
+| `planning/local.py` | SLSQP on the soaring genome, single and multi-start: the teacher's last step |
+| `nmpc.py` | nonlinear MPC baseline of a climb, solved by IPOPT (needs CasADi) |
+| **Learned planners** | |
+| `student.py` | conditional flow matching and the regression baseline |
+| `latent.py` | conditional VAE and genetic search in its latent space |
+| `physvae.py` | command VAE, whose decoded commands are flown by the simulator, and the search over it |
 
 ## Single-thermal planners (phase 6)
 
@@ -74,44 +106,32 @@ turbulence (50 realizations) has a netto RMSE of 0.71 m/s against 0.69 in flight
 python scenarios/s0_glide.py --out results           # about 4 min; prints the S0 table:
                                                       # sink_rate_mean 1.48 (flight) 1.58 (plan) 1.61 (sim+Dryden)
 python scenarios/phase2_teacher.py --out results/phase2 --workers 8
-python scenarios/phase3_dataset.py --train 600 --test 80
-python scenarios/phase3_student.py --steps 20000
 ```
 
-The phase 3 to 6 studies run on a Slurm cluster: set the account and partitions in `slurm/config.sh`, then
-`bash slurm/submit_all.sh` (teacher, merge, students), followed by `strip`, `physics`, `distill`, `xc` or `dagger`
-as the first argument. With the defaults, 15k training situations cost about 80 core-hours. All commands and options:
-[`RESULTS.md`](RESULTS.md#usage-all-phases).
+The phase 3 to 6 studies run on a Slurm cluster. Every command and job, with its inputs, outputs and reference numbers:
+[`REPRODUCING.md`](REPRODUCING.md).
 
 ## Figures
 
-| Figure | Command | Data |
-| --- | --- | --- |
-| `phase2_trajectories.png`, `phase2_convergence.png`, `phase2_summary.txt` | `python scenarios/phase2_teacher.py --out results/phase2` | none, runs the study |
-| `phase3_student.png`, `phase3_summary.txt` | `python scenarios/phase3_student.py` | `phase3_dataset.py` output |
-| `scaling.png`, `methods.png`, `turn_limits.png` | `python scenarios/report_figures.py --src <phase 3 folder from the cluster>` | cluster outputs, not committed |
-| `closed_loop_tracking.png`, `slides/xc_flight.png` | no committed script | |
-| `xc_flight_20km.png` | `slides/xc_flight.png` with the French labels replaced by English ones | |
-| `overview.svg` / `overview.png` | hand-written SVG, rendered with headless Chrome at 2x; crops in `figures/overview/` | |
-| `pipeline.png` (README) | `pdflatex figures/pipeline/pipeline.tex`, then the PDF rendered at 130 dpi | the poster's chain diagram |
-| `xc_20km_3d.gif` (README) | `python scenarios/xc_render3d.py results/phase5_view/xc.html docs/figures/xc_20km_3d.gif --fps 10 --climb-step 1 --glide-step 10 --until 1300 --size 560 315 --frame-ms 100` | `phase5_view.py` output |
+The command behind each figure, or why there is none: [`REPRODUCING.md`](REPRODUCING.md#figures).
 
 ## Code layout
 
-Moved from the top-level README.
-
 | Path | Content |
 | --- | --- |
-| `src/geneticwing/` | flat planning core, aircraft and strip wing, wind models, simulators, GA and NLP planners, VAEs, students, cross-country pilot |
-| `scenarios/` | one script per phase (`s0_glide.py` to `phase6_distill.py`), figures, 3D viewers |
-| `slurm/` | cluster jobs, chained by `submit_all.sh` |
-| `tests/` | 69 tests |
-| `docs/` | [results](RESULTS.md), [implementation](IMPLEMENTATION.md), figures, slides, viewers |
+| `src/geneticwing/` | the library, module by module [above](#components) |
+| `scenarios/` | one script per study (`s0_glide.py`, `phase2_teacher.py` to `phase6_distill.py`), baselines, 6-DOF and weather studies, figures and 3D pages |
+| `slurm/` | cluster jobs, chained by `submit_all.sh`, `weather_chain.sh` and `advanced_plane_chain.sh`; settings in `config.sh` |
+| `tests/` | unit and physics tests, `python -m pytest` |
+| `data/weather/` | [forecast grids](../data/weather/README.md) of three real days |
+| `docs/` | [results](RESULTS.md), [reproduction guide](REPRODUCING.md), [model card](MODEL_CARD.md), [dataset card](DATASET_CARD.md), figures, report, slides, poster, 3D viewers |
+| `results/` | written by the scripts, ignored by git |
 
 ## Credits
 
 - Flatness-based fixed-wing planning, Stratosurfer glide data, energy and netto definitions: Morando et al., ARPL,
-  ICRA 2025 ([arXiv:2502.00581](https://arxiv.org/abs/2502.00581)) and [arXiv:2605.15619](https://arxiv.org/abs/2605.15619).
+  ICRA 2025 ([arXiv:2502.00581](https://arxiv.org/abs/2502.00581)) and
+  [arXiv:2605.15619](https://arxiv.org/abs/2605.15619).
 - GA scheme of the baseline and the offline-tuned reactive law: T. Zohdi's course and drone-swarm work.
 - Latent variable evolution: Volz et al. 2018; data-driven encodings: Gaier, Asteroth and Mouret 2020.
 - Thermal model: M. J. Allen, AIAA 2006-1510. Path following and course law: R. Beard and T. McLain, *Small Unmanned

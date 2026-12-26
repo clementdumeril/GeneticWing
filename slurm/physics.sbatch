@@ -1,6 +1,6 @@
 #!/bin/bash
 # Latent GA with the physics decoder (command VAE + simulator), on one whole CPU node.
-# Writes $DATA/physics/ (summary, weights).
+# Needs $DATA/dataset.npz. Writes $DATA/physics/ (summary, command_vae_d<size>.pt).
 #SBATCH --job-name=gw-physics
 #SBATCH --nodes=1
 #SBATCH --output=%x-%j.out

@@ -1,3 +1,5 @@
+"""Beliefs, replanning and turbulence in the closed loop, and the circle that follows the drifting thermal."""
+
 from dataclasses import replace
 
 import numpy as np
@@ -105,8 +107,9 @@ def test_the_weather_mission_follows_the_drifting_thermal():
     np.testing.assert_allclose(canonical.mission.drift, raw[4:6], atol=1e-9)
     assert np.linalg.norm(canonical.mission.drift) == np.linalg.norm(wind)
 
-    later = belief_scenario(situation, exact_belief(situation), 30.0, np.array([0.0, 0.0, 300.0]),
-                            np.array([10.0, 0.0, 0.0]))
+    later = belief_scenario(
+        situation, exact_belief(situation), 30.0, np.array([0.0, 0.0, 300.0]), np.array([10.0, 0.0, 0.0])
+    )
     np.testing.assert_allclose(later.mission.center, situation.mission.center_at(30.0))
     # a position 50 m from the drifted thermal at 30 s is inside the circle, 50 m from the start point is not
     p = np.asarray(situation.mission.center_at(30.0))
@@ -115,14 +118,26 @@ def test_the_weather_mission_follows_the_drifting_thermal():
 
     def mission_hinge(xy, t):
         pos = np.array([[[xy[0], xy[1], 300.0]]])
-        s = flat_state(situation.aircraft, np.array([[t]]), pos, np.zeros_like(pos) + [0, 10, 0], np.zeros_like(pos),
-                       situation.wind(pos, np.array([[t]])))
+        s = flat_state(
+            situation.aircraft,
+            np.array([[t]]),
+            pos,
+            np.zeros_like(pos) + [0, 10, 0],
+            np.zeros_like(pos),
+            situation.wind(pos, np.array([[t]])),
+        )
         return float(np.max(problem.hinges(s)["mission"]))
 
     assert mission_hinge(p + [50.0, 0.0], 30.0) < 0.0  # 50 m from the thermal it follows
     # a still circle (a fixed area) left behind: the same point is farther from its centre
     still = SoaringProblem(replace(situation, mission=LoiterMission(situation.mission.center, 300.0)))
     pos = np.array([[[p[0] + 50.0, p[1], 300.0]]])
-    s = flat_state(situation.aircraft, np.array([[30.0]]), pos, np.zeros_like(pos) + [0, 10, 0], np.zeros_like(pos),
-                   situation.wind(pos, np.array([[30.0]])))
-    assert float(np.max(still.hinges(s)['mission'])) > mission_hinge(p + [50.0, 0.0], 30.0)
+    s = flat_state(
+        situation.aircraft,
+        np.array([[30.0]]),
+        pos,
+        np.zeros_like(pos) + [0, 10, 0],
+        np.zeros_like(pos),
+        situation.wind(pos, np.array([[30.0]])),
+    )
+    assert float(np.max(still.hinges(s)["mission"])) > mission_hinge(p + [50.0, 0.0], 30.0)

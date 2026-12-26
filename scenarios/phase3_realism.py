@@ -12,11 +12,14 @@ the coordinated-turn radius ``V_a^2 / (g tan|bank|)``, for several radii:
 If the gain only came from turns too tight for a real sailplane, it shrinks
 as the radius grows. With ``--strip``, the limit is physical instead: the
 strip-theory wing of ``geneticwing.strip`` (inner-wing stall, aileron
-authority, aileron drag) applies to every method. The command VAE is the one trained by phase3_physics.py
-(``--margins``), loaded from ``--vae``. ``--airframes`` repeats the test on
+authority, aileron drag) applies to every method. The command VAE is the one
+trained by ``phase3_physics.py --margins``. ``--airframes`` repeats the test on
 SB-XC variants (``cd0:1.2``, ``cl_max:0.8``, ``mass:1.2``...): every method,
 teacher included, flies the modified airframe, while the command VAE stays
 the one trained on the nominal one -- a sensitivity test of the estimated polar.
+
+Reads the dataset (its test situations), the tuned law and the command VAE.
+Writes ``realism_summary.txt`` and ``realism_summary.json`` in ``--out``.
 
 Run: ``python scenarios/phase3_realism.py --data D/dataset.npz --theta D/theta.npy --vae D/physics/command_vae_d16.pt``
 """
@@ -50,15 +53,24 @@ _CFG: dict = {}
 
 
 def _sim(cfg, aircraft=SBXC_APPROX) -> SimConfig:
-    return SimConfig(aircraft, dt=cfg["dt"], knots=cfg["knots"], cl_limit=0.75, bank_max_deg=38.0,
-                     load_max=2.1, thrust_max=0.8 * MOTOR_THRUST)
+    return SimConfig(
+        aircraft,
+        dt=cfg["dt"],
+        knots=cfg["knots"],
+        cl_limit=0.75,
+        bank_max_deg=38.0,
+        load_max=2.1,
+        thrust_max=0.8 * MOTOR_THRUST,
+    )
 
 
 def _init_worker(state, cfg):
     global _VAE, _CFG
     torch.set_num_threads(1)
     c = state["config"]
-    _VAE = ConditionalVAE(c["dim"], cfg["context_dim"], c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu")
+    _VAE = ConditionalVAE(
+        c["dim"], cfg["context_dim"], c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu"
+    )
     _VAE.load(state)
     _CFG = cfg
 
@@ -112,7 +124,10 @@ def evaluate(job):
     sim = _sim(_CFG, overrides["aircraft"])
     out = {}
     t0 = time.perf_counter()
-    out["Teacher"] = (teacher_under_limit(instance, overrides, _CFG["theta"], _CFG["nlp_budget"]), time.perf_counter() - t0)
+    out["Teacher"] = (
+        teacher_under_limit(instance, overrides, _CFG["theta"], _CFG["nlp_budget"]),
+        time.perf_counter() - t0,
+    )
 
     problem = SoaringProblem(canonical_scenario(context, **overrides))
     rng = np.random.default_rng(instance)
@@ -122,30 +137,37 @@ def evaluate(job):
     out["VAE prior x64"] = (float(ev.cost[k]) if ev.feasible[k] else np.nan, time.perf_counter() - t0)
 
     t0 = time.perf_counter()
-    _, cost, feasible = command_latent_search(_VAE, context, sim, _CFG["search_budget"], rng,
-                                             np.zeros((1, _VAE.latent_dim)), **overrides)
+    _, cost, feasible = command_latent_search(
+        _VAE, context, sim, _CFG["search_budget"], rng, np.zeros((1, _VAE.latent_dim)), **overrides
+    )
     out["Physics latent GA"] = (cost if feasible else np.nan, time.perf_counter() - t0)
     return instance, (radius_m, spec), out
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--theta", type=Path, required=True)
-    parser.add_argument("--vae", type=Path, required=True)
-    parser.add_argument("--out", type=Path, default=Path("results/phase3_realism"))
-    parser.add_argument("--radii", type=float, nargs="+", default=[0, 15, 20, 25], help="0 = no limit")
-    parser.add_argument("--max-test", type=int)
-    parser.add_argument("--search-budget", type=int, default=3_000)
-    parser.add_argument("--nlp-budget", type=int, default=6_000)
-    parser.add_argument("--knots", type=int, default=61)
-    parser.add_argument("--dt", type=float, default=0.4)
-    parser.add_argument("--width", type=int, default=512)
-    parser.add_argument("--depth", type=int, default=3)
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
+    parser.add_argument("--data", type=Path, required=True, help="dataset, for its test situations")
+    parser.add_argument("--theta", type=Path, required=True, help="tuned law that seeds the teacher")
+    parser.add_argument("--vae", type=Path, required=True, help="command VAE trained with --margins")
+    parser.add_argument("--out", type=Path, default=Path("results/phase3_realism"), help="output folder")
+    parser.add_argument(
+        "--radii", type=float, nargs="+", default=[0, 15, 20, 25], help="minimum turn radii, m; 0 = no limit"
+    )
+    parser.add_argument("--max-test", type=int, help="number of test situations to run (default: all)")
+    parser.add_argument("--search-budget", type=int, default=3_000, help="simulated flights per GA search")
+    parser.add_argument("--nlp-budget", type=int, default=6_000, help="evaluations per SLSQP run")
+    parser.add_argument("--knots", type=int, default=61, help="command knots over the 60 s climb")
+    parser.add_argument("--dt", type=float, default=0.4, help="simulator time step, s")
+    parser.add_argument("--width", type=int, default=512, help="hidden width of the VAE (as trained)")
+    parser.add_argument("--depth", type=int, default=3, help="hidden layers of the VAE (as trained)")
+    parser.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)")
     parser.add_argument("--strip", action="store_true", help="apply the strip-theory wing to every method")
-    parser.add_argument("--airframes", nargs="+", default=["nominal"],
-                        help="SB-XC variants for every method: nominal or <param>:<factor>, param in cd0, cl_max, mass")
+    parser.add_argument(
+        "--airframes",
+        nargs="+",
+        default=["nominal"],
+        help="SB-XC variants for every method: nominal or <param>:<factor>, param in cd0, cl_max, mass",
+    )
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
@@ -155,15 +177,25 @@ def main() -> None:
     test = sorted(set(d["rec_instance"][test_mask].tolist()))[: args.max_test]
     contexts = {i: d["rec_heading_context"][test_mask & (d["rec_instance"] == i)][0] for i in test}
     state = torch.load(args.vae, weights_only=False, map_location="cpu")
-    cfg = {"context_dim": 6, "width": args.width, "depth": args.depth, "dt": args.dt, "knots": args.knots,
-           "theta": np.load(args.theta), "nlp_budget": args.nlp_budget, "search_budget": args.search_budget,
-           "strip": args.strip}
+    cfg = {
+        "context_dim": 6,
+        "width": args.width,
+        "depth": args.depth,
+        "dt": args.dt,
+        "knots": args.knots,
+        "theta": np.load(args.theta),
+        "nlp_budget": args.nlp_budget,
+        "search_budget": args.search_budget,
+        "strip": args.strip,
+    }
     for spec in args.airframes:
         airframe(spec)  # fail before the pool starts
     conditions = [(r, a) for r in args.radii for a in args.airframes]
     jobs = [(i, contexts[i], r, a) for r, a in conditions for i in test]
-    print(f"{len(test)} situations x {len(args.radii)} radii x {len(args.airframes)} airframes, "
-          f"{args.workers} workers", flush=True)
+    print(
+        f"{len(test)} situations x {len(args.radii)} radii x {len(args.airframes)} airframes, {args.workers} workers",
+        flush=True,
+    )
 
     results: dict = {c: {} for c in conditions}
     with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker, initargs=(state, cfg)) as pool:
@@ -172,7 +204,10 @@ def main() -> None:
             if k % 25 == 0:
                 print(f"[{time.perf_counter() - start:6.0f}s] {k + 1}/{len(jobs)}", flush=True)
 
-    lines = [f"{'R_min':>6} | {'airframe':<12} | {'method':<18}{'solved':>8}{'mean cost':>11}{'gap to teacher':>16}{'median s':>10}"]
+    lines = [
+        f"{'R_min':>6} | {'airframe':<12} | {'method':<18}{'solved':>8}{'mean cost':>11}{'gap to teacher':>16}"
+        f"{'median s':>10}"
+    ]
     summary = {}
     for r, a in conditions:
         teacher = np.array([results[r, a][i]["Teacher"][0] for i in test])
