@@ -1,6 +1,9 @@
+"""Cross-country tasks: thermal field, speed to fly, motor and MacCready pilots, deadline rule."""
+
 from dataclasses import replace
 
 import numpy as np
+import pytest
 
 from geneticwing.aircraft import SBXC_APPROX as AC
 from geneticwing.crosscountry import (
@@ -29,6 +32,7 @@ def test_speed_to_fly_rises_with_the_macready_setting_and_falls_in_lift():
     assert speed_to_fly(AC, 1.0, air_vertical=1.0) < speed_to_fly(AC, 1.0)
 
 
+@pytest.mark.slow
 def test_motor_flight_scores_about_one():
     task = xc_family(1, distance=2_000.0)
     flight = fly_xc(task, MotorPilot())
@@ -36,6 +40,7 @@ def test_motor_flight_scores_about_one():
     assert flight.battery > 0.8 * reference_energy(task) and not flight.violated
 
 
+@pytest.mark.slow
 def test_macready_pilot_climbs_and_saves_battery():
     task = replace(xc_family(2, distance=8_000.0), start=(0.0, 0.0, 200.0))
     motor = fly_xc(task, MotorPilot())

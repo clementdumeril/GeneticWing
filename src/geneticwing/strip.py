@@ -6,8 +6,9 @@ strip at spanwise position ``y`` (positive towards the outer wing) flies at
 
     V(y) = V (1 + y cos(bank) / R).
 
-On a 4.6 m span circling at 15 m, the inner tip is about 15 % slower than the
-outer tip, so it lifts about 28 % less. The outer wing then rolls the aircraft
+On a 4.6 m span circling at 15 m, the inner tip is up to 15 % slower than the
+middle of the wing (at small bank), so at the same lift coefficient it lifts up
+to 28 % less per unit area. The outer wing then rolls the aircraft
 further into the turn (the overbanking tendency), and the ailerons must hold
 the bank by adding lift on the inner side. Two physical limits follow:
 
@@ -30,14 +31,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
+from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from geneticwing.aircraft import Aircraft
+
+_BANKS_DEG = np.linspace(1, 45, 450)  # bank grid of minimum_turn_radius
 
 
 @dataclass(frozen=True)
 class StripWing:
+    """Trapezoidal wing with outboard ailerons, cut into ``n_strips`` strips of equal width."""
+
     span: float  # m
     root_chord: float  # m
     tip_chord: float  # m
@@ -48,14 +55,19 @@ class StripWing:
     n_strips: int = 40
 
     @classmethod
-    def trapezoid(cls, area: float, aspect_ratio: float, taper: float = 0.5, **kwargs) -> "StripWing":
+    def trapezoid(cls, area: float, aspect_ratio: float, taper: float = 0.5, **kwargs: Any) -> StripWing:
+        """Wing of a given area (m^2), aspect ratio and taper (tip chord over root chord); ``kwargs``: other fields."""
         span = np.sqrt(aspect_ratio * area)
         root = 2.0 * area / (span * (1.0 + taper))
         return cls(span=span, root_chord=root, tip_chord=taper * root, **kwargs)
 
     @cached_property
-    def stations(self):
-        """Strip centers ``y`` (m), chords and widths, ordered from the inner tip to the outer tip."""
+    def stations(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Strip centers ``y`` (m), chords (m), widths (m) and aileron side ``s``, each ``(n_strips,)``.
+
+        Ordered from the inner tip to the outer tip; ``s`` is +1 on the inner
+        aileron, -1 on the outer one, 0 elsewhere.
+        """
         half = self.span / 2.0
         edges = np.linspace(-half, half, self.n_strips + 1)
         y = 0.5 * (edges[1:] + edges[:-1])
@@ -67,23 +79,27 @@ class StripWing:
 
     @property
     def area(self) -> float:
+        """Wing area as the sum of the strips, m^2."""
         _, chord, width, _ = self.stations
         return float(np.sum(chord * width))
 
 
 @dataclass
 class TurnLoads:
+    """Result of :func:`turn_loads`, each array of the broadcast shape of its inputs."""
+
     cl_body: np.ndarray  # symmetric part of the lift coefficient
     aileron: np.ndarray  # aileron lift-coefficient change needed to hold the bank
     cl_max_local: np.ndarray  # highest local lift coefficient along the span
     extra_drag: np.ndarray  # N, profile drag of the deflected ailerons
 
 
-def turn_loads(wing: StripWing, aircraft: Aircraft, airspeed, bank, cl) -> TurnLoads:
+def turn_loads(wing: StripWing, aircraft: Aircraft, airspeed: ArrayLike, bank: ArrayLike, cl: ArrayLike) -> TurnLoads:
     """Spanwise loads of a coordinated turn, batched over any array shape.
 
-    ``cl`` is the point-mass lift coefficient (lift over dynamic pressure times
-    wing area); the turn radius follows from the bank, ``V^2 / (g tan|bank|)``.
+    ``airspeed`` is in m/s, ``bank`` in rad (either sign, same loads). ``cl`` is
+    the point-mass lift coefficient (lift over dynamic pressure times wing area); the
+    turn radius follows from the bank, ``V^2 / (g tan|bank|)``.
     """
     airspeed, bank, cl = np.broadcast_arrays(*(np.asarray(x, dtype=float) for x in (airspeed, bank, cl)))
     y, chord, width, side = wing.stations
@@ -104,9 +120,12 @@ def turn_loads(wing: StripWing, aircraft: Aircraft, airspeed, bank, cl) -> TurnL
 
 
 def minimum_turn_radius(
-    wing: StripWing, aircraft: Aircraft, airspeed: float, cl_limit: float, banks_deg=np.linspace(1, 45, 450)
-) -> dict:
-    """Smallest steady-turn radius at ``airspeed`` (bank up to 45 deg), from the point mass and from the strips.
+    wing: StripWing, aircraft: Aircraft, airspeed: float, cl_limit: float, banks_deg: np.ndarray = _BANKS_DEG
+) -> dict[str, float]:
+    """Smallest steady-turn radius (m) at ``airspeed`` (m/s), from the point mass and from the strips.
+
+    Keys ``"point_mass"`` and ``"strip"``; infinity when no bank of
+    ``banks_deg`` (1 to 45 deg by default) is allowed.
 
     The point mass only needs its mean C_L below ``cl_limit``; the strip wing
     also needs its highest local C_L below ``cl_limit`` and the ailerons within
@@ -125,18 +144,20 @@ def minimum_turn_radius(
     }
 
 
-def sbxc_wing(**kwargs) -> StripWing:
+def sbxc_wing(**kwargs: Any) -> StripWing:
     """SB-XC: 1.07 m^2, aspect ratio 19.8 (Model Aviation, 1992); taper and ailerons estimated."""
     return StripWing.trapezoid(area=1656 * 0.0254**2, aspect_ratio=19.8, taper=0.5, **kwargs)
 
 
-def protected_cl(wing: StripWing, aircraft: Aircraft, airspeed: float, bank: float, cl: float, fraction: float = 0.9) -> float:
+def protected_cl(
+    wing: StripWing, aircraft: Aircraft, airspeed: float, bank: float, cl: float, fraction: float = 0.9
+) -> float:
     """The largest C_L, up to ``cl``, that keeps every wing section below ``fraction`` of its stall.
 
     An autopilot's angle-of-attack protection works on the mean C_L; in a slow
     turn the inner wing works harder than the mean, so the cap shrinks with
     bank and with low airspeed. The ratio of the local peak to the mean C_L is
-    taken at ``cl`` (it hardly depends on it).
+    taken at ``cl`` (it hardly depends on it). ``airspeed`` in m/s, ``bank`` in rad.
     """
     if cl <= 0.0:
         return cl

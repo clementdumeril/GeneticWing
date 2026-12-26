@@ -7,6 +7,9 @@ script records the constraints still violated after the teacher's NLP, then
 retries the NLP from other seeds: the straight glide, the law with wider or
 faster orbits, and the law seed solved without the teacher's margins.
 
+Reads the merged dataset and its law; writes one JSON file (``--out``) and
+prints how many situations each seed rescues.
+
 Run: ``python scenarios/phase3_unsolved.py --data D/dataset.npz --theta D/theta.npy --count 128 --out D/unsolved.json``
 (``--part k/n`` takes every n-th situation from the k-th, to split the work across machines).
 """
@@ -24,14 +27,14 @@ from pathlib import Path
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from geneticwing.benchmarks import s1_family, with_margins  # noqa: E402
-from geneticwing.planning.local import solve_local  # noqa: E402
-from geneticwing.policies import simulate_law  # noqa: E402
-from geneticwing.seeding import fit_genome  # noqa: E402
-from geneticwing.soaring import SoaringProblem  # noqa: E402
-from geneticwing.strip import sbxc_wing  # noqa: E402
+from geneticwing.benchmarks import s1_family, with_margins
+from geneticwing.planning.local import solve_local
+from geneticwing.policies import simulate_law
+from geneticwing.seeding import fit_genome
+from geneticwing.soaring import SoaringProblem
+from geneticwing.strip import sbxc_wing
 
 DIRECTION_GENE, RADIUS_GENE, ORBIT_SPEED_GENE = 6, 0, 1
 # Law variants: gene -> value (radius 20..150 m, orbit speed 0.85..1.5 of min-drag speed).
@@ -68,15 +71,15 @@ def diagnose(job):
     for ccw in (True, False):
         mode = "ccw" if ccw else "cw"
         for name, overrides in VARIANTS.items():
-            x, ev_r, ev_n = attempt(robust, _law_seed(robust, theta, ccw, overrides))
+            _, ev_r, ev_n = attempt(robust, _law_seed(robust, theta, ccw, overrides))
             if name == "law":  # the teacher's own attempt: what is still violated
                 cons = ev_r.constraints[0]
                 out["violated"] += [f"{mode}:{c}" for c, v in zip(SoaringProblem.CONSTRAINTS, cons) if v > 0.0]
             out["strategies"][f"{name}_{mode}"] = float(ev_n.cost[0]) if ev_r.feasible[0] else None
         # Same seed, solved and judged without the margins.
-        x, _, ev_n = attempt(nominal, _law_seed(robust, theta, ccw, {}))
+        _, _, ev_n = attempt(nominal, _law_seed(robust, theta, ccw, {}))
         out["strategies"][f"no_margins_{mode}"] = float(ev_n.cost[0]) if ev_n.feasible[0] else None
-    x, ev_r, ev_n = attempt(robust, robust.straight_genome())
+    _, ev_r, ev_n = attempt(robust, robust.straight_genome())
     out["strategies"]["straight"] = float(ev_n.cost[0]) if ev_r.feasible[0] else None
     return out
 
@@ -87,9 +90,9 @@ def main() -> None:
     parser.add_argument("--theta", type=Path, required=True, help="the law that seeded the teacher")
     parser.add_argument("--count", type=int, default=128, help="unsolved situations: all test ones, then train ones")
     parser.add_argument("--part", default="0/1", help="k/n: every n-th situation from the k-th")
-    parser.add_argument("--nlp-budget", type=int, default=6_000)
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--nlp-budget", type=int, default=6_000, help="evaluations per SLSQP run")
+    parser.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)")
+    parser.add_argument("--out", type=Path, required=True, help="the .json to write")
     args = parser.parse_args()
 
     d = np.load(args.data)
@@ -122,14 +125,18 @@ def summarize(results) -> None:
         costs = [r["strategies"][name] for r in results if r["strategies"][name] is not None]
         mean = f"{np.mean(costs):6.2f}" if costs else "     -"
         print(f"  {name:20s} rescues {len(costs):4d} ({100 * len(costs) / n:3.0f} %), mean cost {mean}")
-    margin = [r for r in results if any(r["strategies"][s] is not None for s in names if not s.startswith("no_margins"))]
+    margin = [
+        r for r in results if any(r["strategies"][s] is not None for s in names if not s.startswith("no_margins"))
+    ]
     print(f"  any seed, with margins: {len(margin)} ({100 * len(margin) / n:.0f} %)")
     counts = {}
     for r in results:
         for v in {v.split(":")[1] for v in r["violated"]}:
             counts[v] = counts.get(v, 0) + 1
-    print("  constraints still violated by the teacher's NLP (situations):",
-          ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])))
+    print(
+        "  constraints still violated by the teacher's NLP (situations):",
+        ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])),
+    )
 
 
 if __name__ == "__main__":

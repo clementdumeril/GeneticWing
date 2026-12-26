@@ -20,26 +20,39 @@ Replanning only helps if it costs nothing when the belief is right, so every
 plan aims at the energy at the end of the flight (a shrinking horizon: a plan
 scored 60 s ahead puts its gain at the end of its window, and replanning every
 10 s would push that gain away for ever), starts from the state reached
-(velocity, acceleration, attitude), keeps the orbit direction already taken,
-is warm-started from the rest of the previous plan, and has that rest as a
-candidate: in its belief a new plan is never worse than carrying on.
+(velocity, acceleration, attitude; the command-VAE planners leave out the climb
+or dive angle, see :class:`_CommandPlanner`), keeps the orbit direction already
+taken, is warm-started from the rest of the previous plan, and has that rest as
+a candidate: in its belief a new plan is never worse than carrying on.
 
-Planners take a belief scenario and the :class:`Start` and return a
-:class:`Plan` in the world frame: :class:`TeacherPlanner` (the dataset
-teacher: law seeds, then the NLP with margins), :class:`LatentPlanner` (the GA
-over the command VAE) and :class:`PriorPlanner` (the best of a few prior
-samples, no search).
+Planners share one call signature (:class:`Planner`): they take a belief
+scenario and the :class:`Start` and return a :class:`Plan` in the world frame.
+:class:`TeacherPlanner` is the dataset teacher (law seeds, then the NLP with
+margins), :class:`LatentPlanner` the GA over the command VAE,
+:class:`PriorPlanner` the best of a few prior samples (no search) and
+:class:`DistilledPlanner` the best of a few samples of the generator distilled
+from the GA.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
-from geneticwing.benchmarks import (MOTOR_THRUST, SBXC, WEATHER_CONTEXT_DIM, canonical_scenario, heading_frame_context,
-                                    platform_for, with_margins)
+from geneticwing.benchmarks import (
+    MOTOR_THRUST,
+    SBXC,
+    WEATHER_CONTEXT_DIM,
+    canonical_scenario,
+    heading_frame_context,
+    platform_for,
+    with_margins,
+)
 from geneticwing.flatness import FlatState, flat_state
 from geneticwing.planning.local import solve_local
 from geneticwing.policies import law_seeds, seed_theta, simulate_law
@@ -50,6 +63,13 @@ from geneticwing.strip import protected_cl, turn_loads
 from geneticwing.wind.base import UniformWind, WindField
 from geneticwing.wind.thermal import Thermal
 from geneticwing.wind.turbulence import DrydenTurbulence
+
+if TYPE_CHECKING:
+    from geneticwing.gzplant import GazeboPlant
+    from geneticwing.latent import ConditionalVAE
+    from geneticwing.sixdof import SixDofPlant
+    from geneticwing.student import FlowMatchingStudent
+    from geneticwing.torchsim import SimConfig
 
 
 # -- belief ------------------------------------------------------------------------------
@@ -63,6 +83,7 @@ class Belief:
 
 
 def _air_parts(situation: SoaringScenario) -> tuple[Thermal, np.ndarray]:
+    """The situation's thermal and its horizontal wind ``(2,)``, m/s."""
     parts = situation.wind.components
     thermal = next(p for p in parts if isinstance(p, Thermal))
     wind = next(p for p in parts if isinstance(p, UniformWind)).velocity
@@ -70,6 +91,7 @@ def _air_parts(situation: SoaringScenario) -> tuple[Thermal, np.ndarray]:
 
 
 def exact_belief(situation: SoaringScenario) -> Belief:
+    """The belief without error: the situation's own thermal and wind."""
     thermal, wind = _air_parts(situation)
     return Belief(tuple(thermal.center), float(thermal.w_star), tuple(wind))
 
@@ -100,6 +122,8 @@ def belief_scenario(
 ) -> SoaringScenario:
     """The planning problem at time ``t0``: the situation as believed, starting from the state reached.
 
+    ``position``, ``velocity`` (ground-relative) and ``acceleration`` are in the
+    world frame (ENU, m and s); the scenario's clock starts at ``t0``.
     The believed thermal has drifted with the believed wind since t = 0. The
     initial airspeed and heading are the current ones through the believed air;
     with ``acceleration`` (in flight) the plan also starts from the current
@@ -132,14 +156,19 @@ class Shifted(WindField):
     """``base`` seen from a clock started at ``t0``."""
 
     base: WindField
-    t0: float
+    t0: float  # s
 
-    def __call__(self, position, t=0.0):
+    def __call__(self, position: np.ndarray, t: np.ndarray | float = 0.0) -> np.ndarray:
         return self.base(position, np.asarray(t, dtype=float) + self.t0)
 
 
 def turbulent_air(situation: SoaringScenario, w20: float, duration: float, seed: int) -> WindField:
-    """The situation's wind plus Dryden turbulence of intensity ``w20`` (0: none)."""
+    """The situation's wind plus Dryden turbulence of intensity ``w20`` (0: none).
+
+    ``w20`` is the mean wind 20 ft above the ground (m/s), ``duration`` the
+    flight's (s). The gusts' longitudinal axis is along the situation's wind,
+    their scales those of its start altitude and airspeed.
+    """
     if w20 <= 0.0:
         return situation.wind
     _, wind = _air_parts(situation)
@@ -156,11 +185,14 @@ def turbulent_air(situation: SoaringScenario, w20: float, duration: float, seed:
 
 # -- planners ------------------------------------------------------------------------------
 def _select(state: FlatState, k: int) -> FlatState:
+    """Trajectory ``k`` of a batch, without the batch axis."""
     return FlatState(**{f.name: getattr(state, f.name)[k] for f in fields(state)})
 
 
 @dataclass
 class Plan:
+    """What a planner returns: the trajectory to track, and what it is worth in the air the planner believed in."""
+
     reference: FlatState  # world frame, clock starting at the planning time
     predicted_cost: float  # in the belief
     predicted_feasible: bool
@@ -176,6 +208,19 @@ class Start:
     thrust: float  # N
     previous: Plan | None = None  # the plan being flown
     elapsed: float = 0.0  # s flown since it was made
+
+
+class Planner(Protocol):
+    """The call every planner of the closed loop answers.
+
+    ``scenario`` is the situation as believed now (:func:`belief_scenario`), its
+    horizon the time left; ``rng`` feeds the planners that sample; ``start`` is
+    the state reached in flight, None before the first plan of a flight that
+    starts level. The plan comes back in the world frame, its clock starting at
+    the call.
+    """
+
+    def __call__(self, scenario: SoaringScenario, rng: np.random.Generator, start: Start | None = None) -> Plan: ...
 
 
 def state_features(scenario: SoaringScenario, start: Start | None) -> np.ndarray:
@@ -216,7 +261,7 @@ class TeacherPlanner:
     plan being flown is one more NLP start.
     """
 
-    def __init__(self, theta: np.ndarray, nlp_budget: int = 6_000):
+    def __init__(self, theta: np.ndarray, nlp_budget: int = 6_000) -> None:
         self.theta, self.nlp_budget = np.asarray(theta), nlp_budget
 
     def __call__(self, scenario: SoaringScenario, rng: np.random.Generator, start: Start | None = None) -> Plan:
@@ -240,10 +285,10 @@ class TeacherPlanner:
 class _FirstKnot:
     """A command VAE whose decoded plans start from the current commands (first knot overridden)."""
 
-    def __init__(self, vae, first: np.ndarray):
+    def __init__(self, vae: ConditionalVAE, first: np.ndarray) -> None:
         self.vae, self.first, self.latent_dim = vae, first, vae.latent_dim
 
-    def decode(self, z, context):
+    def decode(self, z: np.ndarray, context: np.ndarray) -> np.ndarray:
         u = np.array(self.vae.decode(z, context))
         u[..., :3] = self.first
         return u
@@ -257,11 +302,18 @@ class _CommandPlanner:
     instead of the scenario's: room for tracking errors and gusts. The
     teacher's full margins (``with_margins``) leave no feasible circling in a
     motorless strip-wing climb, so only the stall margin is tightened.
+
+    Known limitation: a plan made in flight is simulated from level flight. The
+    simulator (:func:`geneticwing.torchsim.simulate_flights`) starts at the
+    current position, heading and airspeed (and, when replanning, commands),
+    but with a horizontal air velocity: the climb or dive angle already reached
+    is ignored, for the rest of the previous plan too. :class:`TeacherPlanner`
+    starts from the actual velocity and acceleration.
     """
 
     cl_margin: float | None = None
 
-    def __init__(self, vae, cfg):
+    def __init__(self, vae: ConditionalVAE | None, cfg: SimConfig) -> None:
         self.vae, self.cfg = vae, cfg
 
     use_z_i: bool = False  # plan with the situation's thermal depth (else the family's 1000 m, as trained)
@@ -271,23 +323,28 @@ class _CommandPlanner:
         """Trained on the weather family: 7-term context with z_i, Allen's thermal profile and sink."""
         return getattr(self.vae, "context_dim", 6) == WEATHER_CONTEXT_DIM
 
-    def _problem(self, scenario: SoaringScenario):
+    def _problem(self, scenario: SoaringScenario) -> tuple[np.ndarray, SimConfig, SoaringProblem]:
+        """The situation's heading-frame context, the simulator's settings and the problem in the canonical frame."""
         if self.cfg.aircraft != scenario.aircraft:
-            raise ValueError(f"the command VAE was trained for {self.cfg.aircraft.name!r}, the situation flies "
-                             f"{scenario.aircraft.name!r}")
+            raise ValueError(
+                f"the command VAE was trained for {self.cfg.aircraft.name!r}, the situation flies "
+                f"{scenario.aircraft.name!r}"
+            )
         platform = platform_for(scenario.aircraft, default=SBXC)
         if self.weather:  # the situation's thermal is taken with Allen's profile, at its own z_i
             context = heading_frame_context(scenario, weather=True)
             cfg = replace(self.cfg, initial_airspeed=scenario.airspeed)
-            canonical = canonical_scenario(context, platform, airspeed=scenario.airspeed,
-                                           strip_wing=scenario.strip_wing, horizon=scenario.horizon)
+            canonical = canonical_scenario(
+                context, platform, airspeed=scenario.airspeed, strip_wing=scenario.strip_wing, horizon=scenario.horizon
+            )
             if self.cl_margin is not None:
                 canonical = replace(canonical, cl_margin=self.cl_margin)
             return context, cfg, SoaringProblem(canonical)
         context = heading_frame_context(scenario)
         cfg = replace(self.cfg, initial_airspeed=scenario.airspeed)
-        canonical = canonical_scenario(context, platform, airspeed=scenario.airspeed, strip_wing=scenario.strip_wing,
-                                       horizon=scenario.horizon)
+        canonical = canonical_scenario(
+            context, platform, airspeed=scenario.airspeed, strip_wing=scenario.strip_wing, horizon=scenario.horizon
+        )
         if self.use_z_i:
             from geneticwing.torchsim import canonical_wind
 
@@ -298,7 +355,9 @@ class _CommandPlanner:
             canonical = replace(canonical, cl_margin=self.cl_margin)
         return context, cfg, SoaringProblem(canonical)
 
-    def _in_flight(self, start: Start | None, context: np.ndarray, cfg):
+    def _in_flight(
+        self, start: Start | None, context: np.ndarray, cfg: SimConfig
+    ) -> tuple[ConditionalVAE | _FirstKnot, np.ndarray | None, np.ndarray | None]:
         """Decoder to use, the rest of the previous plan's commands (a candidate), and its latent code."""
         from geneticwing.physvae import to_unit_commands
 
@@ -312,6 +371,7 @@ class _CommandPlanner:
         return _FirstKnot(self.vae, first), rest[None], self.vae.encode(rest[None], context[None])
 
     def _to_world(self, ev: Evaluation, k: int, scenario: SoaringScenario, commands: np.ndarray) -> Plan:
+        """Flight ``k`` of ``ev``, turned from the canonical frame (start at the origin, nose along +x) to the world."""
         s = _select(ev.state, k)
         h = np.radians(scenario.heading_deg)
         rot = np.array([[np.sin(h), -np.cos(h), 0.0], [np.cos(h), np.sin(h), 0.0], [0.0, 0.0, 1.0]])
@@ -324,7 +384,9 @@ class _CommandPlanner:
 class LatentPlanner(_CommandPlanner):
     """The GA over the command VAE's latent vector (``budget`` flights per plan)."""
 
-    def __init__(self, vae, cfg, budget: int = 3_000, cl_margin: float | None = None):
+    def __init__(
+        self, vae: ConditionalVAE, cfg: SimConfig, budget: int = 3_000, cl_margin: float | None = None
+    ) -> None:
         super().__init__(vae, cfg)
         self.budget, self.cl_margin = budget, cl_margin
         self.recorder: list | None = None  # a list: every plan the GA wins is appended (to distill it in flight)
@@ -343,15 +405,22 @@ class LatentPlanner(_CommandPlanner):
             if carry.fitness[0] < ev.fitness[0]:
                 return self._to_world(carry, 0, scenario, rest[0])
         if self.recorder is not None:
-            self.recorder.append({"context": context, "state": state_features(scenario, start), "x": x,
-                                  "fitness": float(ev.fitness[0]), "cost": float(ev.cost[0])})
+            self.recorder.append(
+                {
+                    "context": context,
+                    "state": state_features(scenario, start),
+                    "x": x,
+                    "fitness": float(ev.fitness[0]),
+                    "cost": float(ev.cost[0]),
+                }
+            )
         return self._to_world(ev, 0, scenario, commands)
 
 
 class PriorPlanner(_CommandPlanner):
     """The best of ``samples`` prior samples of the command VAE, flown in the belief: no search."""
 
-    def __init__(self, vae, cfg, samples: int = 64, cl_margin: float | None = None):
+    def __init__(self, vae: ConditionalVAE, cfg: SimConfig, samples: int = 64, cl_margin: float | None = None) -> None:
         super().__init__(vae, cfg)
         self.samples, self.cl_margin = samples, cl_margin
 
@@ -377,7 +446,14 @@ class DistilledPlanner(_CommandPlanner):
     which the command VAE decodes. No search: about 0.2 s per plan.
     """
 
-    def __init__(self, vae, cfg, flow, samples: int = 64, cl_margin: float | None = None):
+    def __init__(
+        self,
+        vae: ConditionalVAE,
+        cfg: SimConfig,
+        flow: FlowMatchingStudent,
+        samples: int = 64,
+        cl_margin: float | None = None,
+    ) -> None:
         super().__init__(vae, cfg)
         self.flow, self.samples, self.cl_margin = flow, samples, cl_margin
 
@@ -399,47 +475,59 @@ class DistilledPlanner(_CommandPlanner):
         return self._to_world(ev, k, scenario, candidates[k])
 
 
-def load_distilled(path, latent_dim: int, context_dim: int = 6):
-    """The distilled generator saved by ``phase6_distill.py`` (``distilled_flow.pt``)."""
+def load_distilled(path: str | Path, latent_dim: int, context_dim: int = 6) -> FlowMatchingStudent:
+    """The distilled generator saved by ``phase6_distill.py`` (``distilled_flow.pt``), on the CPU.
+
+    ``latent_dim`` is the command VAE's. The file's own context length is used
+    when it holds one; ``context_dim`` is for older files.
+    """
     import torch
 
     from geneticwing.student import FlowMatchingStudent
 
     state = torch.load(path, weights_only=False, map_location="cpu")
-    return FlowMatchingStudent.from_state(state, latent_dim, state.get("context_dim", context_dim),
-                                          state.get("width", 256), state.get("depth", 3))
+    return FlowMatchingStudent.from_state(
+        state, latent_dim, state.get("context_dim", context_dim), state.get("width", 256), state.get("depth", 3)
+    )
 
 
 # -- the loop ---------------------------------------------------------------------------------
 @dataclass(frozen=True)
 class LoopConfig:
+    """How a closed-loop flight is flown: duration, replanning period, tracker, and the airframe that flies it."""
+
     duration: float = 60.0  # s
     replan_every: float | None = 10.0  # s; None = plan once and fly it (open loop)
     dt: float = 0.02  # s, tracker step
     # The autopilot: motor, angle-of-attack protection at the nominal C_L margin, bank kept under the 45 deg limit.
     # Its thrust_max None: the situation's motor (a motorless climb, flown unpowered, keeps the SB-XC's 15 N).
-    tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(
-        powered=True, thrust_max=None, cl_max_fraction=0.9, bank_max_deg=40.0))
+    tracker: TrackerConfig = field(
+        default_factory=lambda: TrackerConfig(powered=True, thrust_max=None, cl_max_fraction=0.9, bank_max_deg=40.0)
+    )
     inner_wing_protection: float | None = None  # with a strip wing: keep every section below this fraction of its stall
     # A geneticwing.sixdof.SixDofAirframe: fly the plans with the 6-DOF airframe and its autopilot instead of the
     # point mass (the planners still plan with the point mass); or any object with make_plant(gains), such as
     # geneticwing.gzplant.GazeboAirframe (the advanced_plane as Gazebo flies it, propeller and servos included).
     sixdof: object | None = None
     sixdof_gains: object | None = None
-    # The path tracker for the 6-DOF airframe (None: geneticwing.sixdof.SIXDOF_TRACKER, softer lateral and speed loops
+    # The path tracker for the 6-DOF airframe (None: geneticwing.sixdof.sixdof_tracker(), softer lateral and speed loops
     # tuned for its slower roll; the point mass keeps `tracker`).
     sixdof_tracker: TrackerConfig | None = None
 
 
 @dataclass
 class Flight:
+    """A flown closed loop: the trajectory, its score in the real air, and the plans behind it."""
+
     state: FlatState  # (1, N) samples, world frame, real air
     evaluation: Evaluation  # real air, nominal constraints, normalized by the flight's duration
     stalled: bool  # the C_L (6-DOF: the angle of attack) or a wing section beyond its stall limit at some point
     plans: list[Plan]
-    plan_seconds: list[float]
+    plan_seconds: list[float]  # s of wall clock per plan
     violated: list[str]  # constraints exceeded by more than FLIGHT_TOLERANCE, and "diverged" for a NaN state
-    sixdof: dict | None = None  # 6-DOF flights: angle of attack (and its margin and stall angles), sideslip, roll rate, surfaces
+    sixdof: dict | None = (
+        None  # 6-DOF flights: angle of attack (and its margin and stall angles), sideslip, roll rate, surfaces
+    )
 
     @property
     def feasible(self) -> bool:
@@ -452,7 +540,8 @@ FLIGHT_TOLERANCE = 1e-3
 
 
 def stall_flags(problem: SoaringProblem, state: FlatState) -> np.ndarray:
-    """Whether each flight stalls: mean C_L beyond C_L max, or a strip of the wing beyond its section stall."""
+    """Whether each flight of a batch ``(P, N)`` stalls, as booleans ``(P,)``: mean C_L beyond C_L max, or a strip
+    of the wing beyond its section stall."""
     sc, ac = problem.scenario, problem.scenario.aircraft
     stalled = np.max(state.cl, axis=-1) > ac.cl_max
     if sc.strip_wing is not None:
@@ -461,7 +550,9 @@ def stall_flags(problem: SoaringProblem, state: FlatState) -> np.ndarray:
     return stalled
 
 
-def airframe_envelope(plant, problem: SoaringProblem, state: FlatState, hinges: dict) -> tuple[dict, bool, dict]:
+def airframe_envelope(
+    plant: SixDofPlant | GazeboPlant, problem: SoaringProblem, state: FlatState, hinges: dict[str, np.ndarray]
+) -> tuple[dict[str, np.ndarray], bool, dict[str, float]]:
     """A 6-DOF flight's C_L margin, bank and stall, read on the airframe itself rather than on the point mass.
 
     The point mass stalls at its trimmed C_L max (0.87 for the Advanced Plane, the tail's download included); the
@@ -475,7 +566,8 @@ def airframe_envelope(plant, problem: SoaringProblem, state: FlatState, hinges: 
     af, sc = plant.af, problem.scenario
     n = state.t.shape[-1]
 
-    def logged(key):  # one sample per tracker step, at the step's start; the last sample repeats the one before
+    # One sample per tracker step, at the step's start; the last sample repeats the one before.
+    def logged(key: str) -> np.ndarray:
         x = np.asarray(plant.log[key], dtype=float).reshape(len(plant.log[key]), -1)[:, 0]
         return np.concatenate([x, np.full(n - x.size, x[-1] if x.size else np.nan)])[None]
 
@@ -489,28 +581,36 @@ def airframe_envelope(plant, problem: SoaringProblem, state: FlatState, hinges: 
     if sc.strip_wing is not None:
         loads = turn_loads(sc.strip_wing, sc.aircraft, state.airspeed, state.bank, state.cl)
         stalled |= bool(np.max(loads.cl_max_local) > sc.strip_wing.local_cl_max)
-    return hinges, stalled, dict(alpha_margin_deg=float(np.degrees(alpha_margin)), alpha_stall_deg=float(np.degrees(peak)))
+    return (
+        hinges,
+        stalled,
+        dict(alpha_margin_deg=float(np.degrees(alpha_margin)), alpha_stall_deg=float(np.degrees(peak))),
+    )
 
 
 def fly_closed_loop(
     situation: SoaringScenario,
     air: WindField,
     belief: Belief,
-    planner,
+    planner: Planner,
     config: LoopConfig = LoopConfig(),
     rng: np.random.Generator | None = None,
     initial: tuple[np.ndarray, np.ndarray, float, float, float] | None = None,
-    on_segment=None,
+    on_segment: Callable[[float, FlatState], Belief | None] | None = None,
 ) -> Flight:
     """Fly ``situation`` in ``air`` for ``config.duration`` seconds, replanning in ``belief``.
 
-    ``initial = (velocity, acceleration, C_L, bank, thrust)`` starts the flight from
-    a state reached in flight (a cross-country climb) instead of level flight;
-    the first plan then starts from it too.
+    ``air`` and ``belief`` are on the flight's clock (zero at the start) and in the
+    world frame (ENU). The flight ends early when a plan's end point is passed before
+    its segment is over.
 
-    ``on_segment(t0, segment)``, called after every flown segment (its clock
-    starting at ``t0``), may return a new :class:`Belief` for the next plan: an
-    estimator of the thermal fed by what the aircraft measured on the way.
+    ``initial = (velocity, acceleration, C_L, bank, thrust)`` (m/s relative to the
+    ground, m/s^2, rad, N) starts the flight from a state reached in flight (a
+    cross-country climb) instead of level flight; the first plan then starts from it too.
+
+    ``on_segment(t0, segment)``, called after every flown segment (whose clock starts
+    at zero at the flight's ``t0``), may return a new :class:`Belief` for the next
+    plan: an estimator of the thermal fed by what the aircraft measured on the way.
     """
     rng = np.random.default_rng(0) if rng is None else rng
     ac = situation.aircraft
@@ -541,8 +641,10 @@ def fly_closed_loop(
             plant = SixDofPlant(config.sixdof, config.sixdof_gains or AutopilotGains())
         # the tracker computes C_L and thrust for `ac`: the rigid body must be that aircraft
         if abs(plant.af.mass - ac.mass) > 0.02 * ac.mass or abs(plant.af.area - ac.wing_area) > 0.02 * ac.wing_area:
-            raise ValueError(f"the 6-DOF airframe ({plant.af.name}: {plant.af.mass:.3g} kg, {plant.af.area:.3g} m^2) "
-                             f"is not the situation's aircraft ({ac.name}: {ac.mass:.3g} kg, {ac.wing_area:.3g} m^2)")
+            raise ValueError(
+                f"the 6-DOF airframe ({plant.af.name}: {plant.af.mass:.3g} kg, {plant.af.area:.3g} m^2) "
+                f"is not the situation's aircraft ({ac.name}: {ac.mass:.3g} kg, {ac.wing_area:.3g} m^2)"
+            )
         tracker = config.sixdof_tracker or sixdof_tracker(config.tracker)
     t0, pieces, plans, seconds = 0.0, [], [], []
     while config.duration - t0 > 2.0 * config.dt:
@@ -552,9 +654,20 @@ def fly_closed_loop(
         seconds.append(time.perf_counter() - tic)
         plans.append(plan)
         span = left if config.replan_every is None else min(config.replan_every, left)
-        seg = simulate_tracking(ac, plan.reference, Shifted(air, t0), p, v, tracker, dt=config.dt,
-                                max_duration=span, initial_attitude=attitude, extra_drag=extra_drag,
-                                cl_limit=cl_limit, plant=plant)
+        seg = simulate_tracking(
+            ac,
+            plan.reference,
+            Shifted(air, t0),
+            p,
+            v,
+            tracker,
+            dt=config.dt,
+            max_duration=span,
+            initial_attitude=attitude,
+            extra_drag=extra_drag,
+            cl_limit=cl_limit,
+            plant=plant,
+        )
         pieces.append((seg, t0))
         if on_segment is not None:
             updated = on_segment(t0, seg)
@@ -562,19 +675,22 @@ def fly_closed_loop(
                 belief = updated
         p, v, a = seg.position[-1], seg.velocity[-1], seg.acceleration[-1]
         attitude = (float(seg.cl[-1]), float(seg.bank[-1]))
-        start = Start(attitude[0], attitude[1], float(np.clip(seg.thrust_required[-1], 0.0, thrust_max)),
-                      plan, float(seg.t[-1]))
+        start = Start(
+            attitude[0], attitude[1], float(np.clip(seg.thrust_required[-1], 0.0, thrust_max)), plan, float(seg.t[-1])
+        )
         t0 += float(seg.t[-1])
         if seg.t[-1] < span - 1.5 * config.dt:  # the plan ended before the segment did
             break
 
     # Stitch the segments: each one starts where the previous ended.
-    t = np.concatenate([piece.t[(i > 0):] + t_start for i, (piece, t_start) in enumerate(pieces)])
-    pos, vel, acc = (np.concatenate([getattr(piece, name)[(i > 0):] for i, (piece, _) in enumerate(pieces)])
-                     for name in ("position", "velocity", "acceleration"))
+    t = np.concatenate([piece.t[(i > 0) :] + t_start for i, (piece, t_start) in enumerate(pieces)])
+    pos, vel, acc = (
+        np.concatenate([getattr(piece, name)[(i > 0) :] for i, (piece, _) in enumerate(pieces)])
+        for name in ("position", "velocity", "acceleration")
+    )
     state = flat_state(ac, t[None], pos[None], vel[None], acc[None], air(pos, t)[None])
-    if plant is not None:  # score the motor's actual thrust, not the point mass's reading of the flight
-        spent = np.concatenate([piece.thrust_required[(i > 0):] for i, (piece, _) in enumerate(pieces)])
+    if plant is not None:  # score the thrust commanded to the motor, not the point mass's reading of the flight
+        spent = np.concatenate([piece.thrust_required[(i > 0) :] for i, (piece, _) in enumerate(pieces)])
         state = replace(state, thrust_required=spent[None])
     problem = SoaringProblem(replace(situation, wind=air, horizon=float(t[-1])))
     ev = problem.score(state)
@@ -585,7 +701,9 @@ def fly_closed_loop(
         sixdof = {**plant.summary(), **angles}
     violated = [name for name in SoaringProblem.CONSTRAINTS if np.max(hinges[name]) > FLIGHT_TOLERANCE]
     # NaN compares false with every limit: a flight whose state blew up would pass them all, so it is lost
-    if not (all(np.all(np.isfinite(x)) for x in (state.position, state.velocity, state.acceleration))
-            and np.isfinite(ev.cost[0])):
+    if not (
+        all(np.all(np.isfinite(x)) for x in (state.position, state.velocity, state.acceleration))
+        and np.isfinite(ev.cost[0])
+    ):
         violated.append("diverged")
     return Flight(state, ev, stalled, plans, seconds, violated, sixdof)

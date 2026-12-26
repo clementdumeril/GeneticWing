@@ -1,0 +1,18 @@
+# Once per clone: pre-commit install
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6  # same version in pyproject.toml and .github/workflows/ci.yml
+    hooks:
+      - id: ruff-check
+      - id: ruff-format
+
+  # Source files only: figures, data, viewers, LaTeX and saved summaries stay as they are.
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        files: &sources '(\.(py|toml|yaml|yml|md|cff|sh|sbatch)|Makefile)$'
+        exclude: &generated '^docs/pipeline/'
+      - id: end-of-file-fixer
+        files: *sources
+        exclude: *generated

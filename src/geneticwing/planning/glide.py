@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+from numpy.typing import ArrayLike
 from scipy.optimize import minimize
 
 from geneticwing.aircraft import Aircraft
@@ -33,13 +34,15 @@ from geneticwing.wind.base import WindField
 
 @dataclass(frozen=True)
 class GlideProblem:
+    """An unpowered glide from ``start`` to the vertical above ``goal_xy``, the arrival altitude being free."""
+
     aircraft: Aircraft
     wind: WindField
-    start: tuple[float, float, float]
-    goal_xy: tuple[float, float]
-    airspeed_ref: float
-    degree: int = 8
-    n_samples: int = 60
+    start: tuple[float, float, float]  # m, ENU
+    goal_xy: tuple[float, float]  # m, east and north
+    airspeed_ref: float  # m/s
+    degree: int = 8  # of the Bernstein segment
+    n_samples: int = 60  # times at which the cost and the constraints are evaluated
     airspeed_tol: float = 0.3  # m/s, half-width of the airspeed band
     thrust_tol: float = 0.02  # fraction of weight
     bank_max_deg: float = 35.0
@@ -47,11 +50,14 @@ class GlideProblem:
 
     @property
     def track(self) -> np.ndarray:
+        """Horizontal unit vector from the start to the goal."""
         d = np.asarray(self.goal_xy, dtype=float) - np.asarray(self.start[:2], dtype=float)
         return d / np.linalg.norm(d)
 
     def initial_velocity(self) -> np.ndarray:
-        """Ground velocity of a steady glide at ``airspeed_ref`` whose ground track points at the goal."""
+        """Ground velocity (m/s, ENU) of a steady glide at ``airspeed_ref`` whose ground track points at the goal.
+
+        Raises ``ValueError`` when the crosswind is too strong for that track."""
         gamma, _, _ = self.aircraft.steady_glide(self.airspeed_ref)
         wind = self.wind(np.asarray(self.start, dtype=float), 0.0)
         h = self.track
@@ -67,19 +73,25 @@ class GlideProblem:
 
 @dataclass
 class GlidePlan:
+    """A solved glide: one Bernstein segment and the solver's outcome."""
+
     problem: GlideProblem
-    control_points: np.ndarray  # (n + 1, 3)
-    duration: float
-    success: bool
+    control_points: np.ndarray  # (n + 1, 3), m, ENU
+    duration: float  # s
+    success: bool  # SLSQP converged and every constraint holds
     message: str
     iterations: int
-    cost: float = field(default=np.nan)
+    cost: float = field(default=np.nan)  # integral of the squared jerk, m^2/s^5
 
     def sample(self, n: int = 400, wind: WindField | None = None) -> FlatState:
-        """Flat state along the plan, optionally re-evaluated in another wind field."""
+        """Flat state at ``n`` even times along the plan, optionally re-evaluated in another wind field."""
         return _flat(self.problem, self.control_points, self.duration, np.linspace(0, 1, n), wind)
 
-def _flat(problem: GlideProblem, cp, duration, tau, wind=None) -> FlatState:
+
+def _flat(
+    problem: GlideProblem, cp: np.ndarray, duration: float, tau: ArrayLike, wind: WindField | None = None
+) -> FlatState:
+    """Flat state at the normalized times ``tau`` in [0, 1]."""
     wind = problem.wind if wind is None else wind
     p, v, a = (evaluate(cp, duration, tau, k) for k in range(3))
     t = tau * duration
@@ -89,7 +101,7 @@ def _flat(problem: GlideProblem, cp, duration, tau, wind=None) -> FlatState:
 class _Layout:
     """Maps the decision vector to control points and back."""
 
-    def __init__(self, problem: GlideProblem):
+    def __init__(self, problem: GlideProblem) -> None:
         self.problem = problem
         self.n = problem.degree
         if self.n < 4:
@@ -124,7 +136,11 @@ def plan_glide(
     initial: tuple[np.ndarray, float] | None = None,
     max_iterations: int = 300,
 ) -> GlidePlan:
-    """Minimum-jerk glide to the goal under no-thrust, airspeed, C_L and bank constraints."""
+    """Minimum-jerk glide to the goal under no-thrust, airspeed, C_L and bank constraints.
+
+    ``initial``: control points ``(degree + 1, 3)`` and duration (s) to start from; None = the straight steady glide.
+    A failed solve is not an error: check :attr:`GlidePlan.success`.
+    """
     layout = _Layout(problem)
     tau = np.linspace(0.0, 1.0, problem.n_samples)
     ac = problem.aircraft

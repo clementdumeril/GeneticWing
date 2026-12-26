@@ -3,6 +3,8 @@
 #   collect - the GA climbs on the 20 km tasks, every climb plan recorded   -> $DATA/dagger/collect/
 #   distill - the generator retrained on the S1 GA solutions + the climbs  -> $DATA/dagger/distill/
 #   fly     - the 20 km tasks with that generator, compared with the earlier pilots -> $DATA/dagger/crosscountry/
+# Needs $DATA/dataset.npz, $DATA/physics/command_vae_d16.pt, $DATA/distill/ga_train.npz and
+# $DATA/crosscountry_fast/crosscountry.json (the earlier pilots).
 #SBATCH --job-name=gw-dagger
 #SBATCH --nodes=1
 #SBATCH --output=%x-%j.out

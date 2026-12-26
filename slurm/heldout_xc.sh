@@ -1,5 +1,7 @@
 #!/bin/bash
-# Submit the held-out cross-country check (slurm/heldout_xc.sbatch) on the strip-wing run.
+# Submit the held-out cross-country check (slurm/heldout_xc.sbatch) on the strip-wing run,
+# after `submit_all.sh dagger`. From the repository root on a login node:
+#   bash slurm/heldout_xc.sh
 set -euo pipefail
 export STRIP=1 PHASE3_NAME=${PHASE3_NAME:-phase3_strip_v2}
 source slurm/config.sh

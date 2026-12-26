@@ -1,3 +1,5 @@
+"""Strip-theory wing: geometry, turn loads, minimum turn radius."""
+
 import numpy as np
 
 from geneticwing.aircraft import SBXC_APPROX as AC

@@ -1,9 +1,11 @@
+"""The batched Gazebo model of the Advanced Plane against the 6-DOF port, and the checks that aircraft match."""
+
 import numpy as np
 import pytest
 
 from geneticwing import gzplane as gz
 from geneticwing.gzplant import GazeboPlant, gazebo_airframe
-from geneticwing.sixdof import P, PHI, PSI, THETA, U, W, SixDofPlant, advanced_plane, aero_wrench, rotation
+from geneticwing.sixdof import PHI, PSI, THETA, P, SixDofPlant, U, W, advanced_plane, aero_wrench, rotation
 from geneticwing.wind.base import UniformWind
 
 
@@ -12,12 +14,12 @@ def _random_states(n, rng):
     Y[:, gz.U] = rng.uniform(5.0, 20.0, n)
     Y[:, gz.V] = rng.uniform(-3.0, 3.0, n)
     Y[:, gz.W] = rng.uniform(-3.0, 8.0, n)  # up to past the stall
-    Y[:, gz.P:gz.R + 1] = rng.uniform(-1.0, 1.0, (n, 3))
+    Y[:, gz.P : gz.R + 1] = rng.uniform(-1.0, 1.0, (n, 3))
     Y[:, gz.PHI] = rng.uniform(-0.8, 0.8, n)
     Y[:, gz.TH] = rng.uniform(-0.4, 0.4, n)
     Y[:, gz.PSI] = rng.uniform(-3.0, 3.0, n)
     Y[:, gz.H] = 300.0
-    Y[:, gz.DE:gz.DR + 1] = rng.uniform(-0.6, 0.6, (n, 3))
+    Y[:, gz.DE : gz.DR + 1] = rng.uniform(-0.6, 0.6, (n, 3))
     wind = rng.uniform(-3.0, 3.0, (n, 3))
     return Y, wind
 
@@ -32,11 +34,11 @@ def test_aerodynamics_match_the_sixdof_port():
     af = advanced_plane()
     for i in range(len(Y)):
         x = np.zeros(12)
-        x[U:W + 1] = Y[i, gz.U:gz.W + 1]
-        x[P:P + 3] = Y[i, gz.P:gz.R + 1]
+        x[U : W + 1] = Y[i, gz.U : gz.W + 1]
+        x[P : P + 3] = Y[i, gz.P : gz.R + 1]
         x[PHI], x[THETA], x[PSI] = Y[i, gz.PHI], Y[i, gz.TH], Y[i, gz.PSI]
-        surfaces = Y[i, gz.DE:gz.DR + 1] * np.array([1.0, -1.0, -1.0])  # da, dr: opposite conventions
-        np.testing.assert_allclose(rotation(*x[PHI:PSI + 1]), C[i], atol=1e-12)
+        surfaces = Y[i, gz.DE : gz.DR + 1] * np.array([1.0, -1.0, -1.0])  # da, dr: opposite conventions
+        np.testing.assert_allclose(rotation(*x[PHI : PSI + 1]), C[i], atol=1e-12)
         force, moment, _ = aero_wrench(af, x, surfaces, wind_ned[i])
         np.testing.assert_allclose(F["F_aero"][i], force, rtol=1e-9, atol=1e-9)
         np.testing.assert_allclose(F["M_aero"][i], moment, rtol=1e-9, atol=1e-9)
@@ -45,7 +47,7 @@ def test_aerodynamics_match_the_sixdof_port():
 def test_trim_matches_the_sixdof_port():
     """Trimmed straight flight at 10 m/s: same elevator as the port's glide trim, for the same aircraft."""
     sim = gz.AdvancedPlane(1)
-    _, controls, throttle, ok = sim.trim(10.0)
+    _, controls, _, ok = sim.trim(10.0)
     assert ok[0]
     assert -0.20 < controls[0, 0] < -0.10  # nose-up elevator of about -9 deg (the 0.12 m centre of pressure)
 
@@ -142,8 +144,9 @@ def test_a_flight_that_diverges_is_lost():
         v[25:] = np.nan
         return Plan(flat_state(scenario.aircraft, t, p, v, np.zeros_like(v), scenario.wind(p, t)), 0.0, True)
 
-    flight = fly_closed_loop(situation, situation.wind, exact_belief(situation), broken,
-                             LoopConfig(duration=8.0, replan_every=None))
+    flight = fly_closed_loop(
+        situation, situation.wind, exact_belief(situation), broken, LoopConfig(duration=8.0, replan_every=None)
+    )
     assert "diverged" in flight.violated and not flight.feasible
 
 
@@ -163,7 +166,9 @@ def test_sixdof_flights_are_judged_on_the_airframes_angle_of_attack():
     t = np.linspace(0.0, 1.0, 3)
     p = np.array(situation.start) + t[:, None] * np.array([0.0, 8.0, 0.0])
     v = np.tile([0.0, 8.0, 0.0], (3, 1))
-    state = flat_state(situation.aircraft, t[None], p[None], v[None], np.zeros_like(v)[None], situation.wind(p, t)[None])
+    state = flat_state(
+        situation.aircraft, t[None], p[None], v[None], np.zeros_like(v)[None], situation.wind(p, t)[None]
+    )
     state = replace(state, cl=np.full((1, 3), 0.84))  # beyond 0.9 C_L max of the point mass
     assert np.max(problem.hinges(state)["cl"]) > FLIGHT_TOLERANCE
     af = gazebo_airframe()

@@ -17,7 +17,11 @@ the data plus its left/right mirror image (an exact symmetry of the problem).
 Cost: net onboard energy normalized by level cruise on the motor (< 0 = gain).
 Gap: method cost minus teacher cost on the same instance (> 0 = worse).
 
-Run: ``python scenarios/phase3_student.py [--steps 20000]`` (after phase3_dataset.py).
+Reads the dataset of ``phase3_dataset.py`` (point-mass wing, S1 family). Writes
+``students.pt``, ``phase3_summary.txt``, ``phase3_summary.json`` and
+``phase3_student.png`` in ``--out``.
+
+Run: ``python scenarios/phase3_student.py --steps 20000`` (after ``phase3_dataset.py``).
 Scaling study: ``--max-train N`` keeps the first N training instances (both
 orbit modes of each), ``--tag`` names the output folder, ``--device cuda``.
 """
@@ -84,8 +88,11 @@ def evaluate_methods(fm, reg, theta, instance, rng):
 
     t0 = time.perf_counter()
     refined, _ = solve_local(pb, out["FM + mutations"]["genome"], ONLINE_NLP_BUDGET)
-    record("FM + mutations + NLP", np.vstack([refined.x, out["FM + mutations"]["genome"]]),
-           time.perf_counter() - t0 + out["FM + mutations"]["ms"] / 1e3)
+    record(
+        "FM + mutations + NLP",
+        np.vstack([refined.x, out["FM + mutations"]["genome"]]),
+        time.perf_counter() - t0 + out["FM + mutations"]["ms"] / 1e3,
+    )
 
     t0 = time.perf_counter()
     law = simulate_law(pb, np.asarray(theta)[None])
@@ -105,17 +112,19 @@ def evaluate_methods(fm, reg, theta, instance, rng):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--data", type=Path, default=Path("results/phase3/dataset.npz"))
-    parser.add_argument("--steps", type=int, default=20_000)
-    parser.add_argument("--out", type=Path, default=Path("results/phase3"))
+    parser.add_argument(
+        "--data", type=Path, default=Path("results/phase3/dataset.npz"), help="dataset of phase3_dataset.py"
+    )
+    parser.add_argument("--steps", type=int, default=20_000, help="training steps")
+    parser.add_argument("--out", type=Path, default=Path("results/phase3"), help="output folder")
     parser.add_argument("--tag", default="", help="sub-folder of --out for this run")
     parser.add_argument("--device", default="auto", help="auto, cpu or cuda")
     parser.add_argument("--max-train", type=int, help="number of training instances to use (default: all)")
-    parser.add_argument("--width", type=int, default=512)
-    parser.add_argument("--depth", type=int, default=4)
-    parser.add_argument("--batch", type=int, default=256)
+    parser.add_argument("--width", type=int, default=512, help="hidden width of both students")
+    parser.add_argument("--depth", type=int, default=4, help="hidden layers of both students")
+    parser.add_argument("--batch", type=int, default=256, help="training batch size")
     parser.add_argument("--max-test", type=int, help="number of test instances to evaluate (default: all)")
-    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--threads", type=int, default=8, help="torch threads while training")
     args = parser.parse_args()
     if args.tag:
         args.out = args.out / args.tag
@@ -131,20 +140,30 @@ def main() -> None:
     mirrored_c, mirrored_g = mirror(contexts, genomes)
     genomes, contexts = np.vstack([genomes, mirrored_g]), np.vstack([contexts, mirrored_c])
     dim, cdim = genomes.shape[1], contexts.shape[1]
-    print(f"training on {n_train_instances} instances, {len(genomes)} teacher solutions (with mirrors), "
-          f"genome dim {dim}, context dim {cdim}")
+    print(
+        f"training on {n_train_instances} instances, {len(genomes)} teacher solutions (with mirrors), "
+        f"genome dim {dim}, context dim {cdim}"
+    )
 
     fm = FlowMatchingStudent(dim, cdim, args.width, args.depth, device=args.device)
     print(f"device: {fm.device}", flush=True)
     log_fm = fm.fit(genomes, contexts, steps=args.steps, batch=args.batch)
     reg = RegressionStudent(dim, cdim, args.width, args.depth, device=args.device)
     log_reg = reg.fit(genomes, contexts, steps=args.steps, batch=args.batch)
-    print(f"flow matching: {log_fm.seconds:.0f}s, final loss {np.mean(log_fm.losses[-200:]):.3f}; "
-          f"regression: {log_reg.seconds:.0f}s, final loss {np.mean(log_reg.losses[-200:]):.3f}")
+    print(
+        f"flow matching: {log_fm.seconds:.0f}s, final loss {np.mean(log_fm.losses[-200:]):.3f}; "
+        f"regression: {log_reg.seconds:.0f}s, final loss {np.mean(log_reg.losses[-200:]):.3f}"
+    )
     args.out.mkdir(parents=True, exist_ok=True)
-    torch.save({"fm": fm.model.state_dict(), "fm_scaler": (fm.scaler.mean, fm.scaler.std),
-                "reg": reg.model.state_dict(), "reg_scaler": (reg.scaler.mean, reg.scaler.std)},
-               args.out / "students.pt")
+    torch.save(
+        {
+            "fm": fm.model.state_dict(),
+            "fm_scaler": (fm.scaler.mean, fm.scaler.std),
+            "reg": reg.model.state_dict(),
+            "reg_scaler": (reg.scaler.mean, reg.scaler.std),
+        },
+        args.out / "students.pt",
+    )
     torch.set_num_threads(1)
 
     teacher = dict(zip(d["teacher_instance"].tolist(), d["teacher_best_cost"].tolist()))
@@ -160,8 +179,10 @@ def main() -> None:
             print(f"evaluated {k + 1}/{len(test_instances)} test instances", flush=True)
 
     methods = list(next(iter(results.values())))
-    lines = [f"{len(test_instances)} test instances, teacher mean cost {np.mean([teacher[i] for i in test_instances]):.2f}",
-             f"{'method':<26}{'feasible':>9}{'samples ok':>12}{'mean cost':>11}{'mean gap':>10}{'median ms':>11}"]
+    lines = [
+        f"{len(test_instances)} test instances, teacher mean cost {np.mean([teacher[i] for i in test_instances]):.2f}",
+        f"{'method':<26}{'feasible':>9}{'samples ok':>12}{'mean cost':>11}{'mean gap':>10}{'median ms':>11}",
+    ]
     summary = {}
     for m in methods:
         rows = [results[i][m] for i in test_instances]
@@ -185,11 +206,24 @@ def main() -> None:
     print(text)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "phase3_summary.txt").write_text(text)
-    (args.out / "phase3_summary.json").write_text(json.dumps(
-        {"training": {"fm_seconds": log_fm.seconds, "reg_seconds": log_reg.seconds, "steps": args.steps,
-                      "train_instances": n_train_instances, "train_solutions": len(genomes),
-                      "width": args.width, "depth": args.depth, "device": str(fm.device)},
-         "methods": summary}, indent=1))
+    (args.out / "phase3_summary.json").write_text(
+        json.dumps(
+            {
+                "training": {
+                    "fm_seconds": log_fm.seconds,
+                    "reg_seconds": log_reg.seconds,
+                    "steps": args.steps,
+                    "train_instances": n_train_instances,
+                    "train_solutions": len(genomes),
+                    "width": args.width,
+                    "depth": args.depth,
+                    "device": str(fm.device),
+                },
+                "methods": summary,
+            },
+            indent=1,
+        )
+    )
     plot(fm, reg, d, test_instances, results, teacher, args.out, log_fm, log_reg)
 
 
@@ -208,17 +242,33 @@ def plot(fm, reg, d, test_instances, results, teacher, out, log_fm, log_reg):
         samples = smooth_genomes(fm.sample(context, 16, 8, np.random.default_rng(1)))
         s = pb.flat(samples)
         for j in range(len(samples)):
-            ax.plot(s.position[j, :, 0], s.position[j, :, 1], color="C0", alpha=0.35, lw=0.8,
-                    label="flow matching samples" if j == 0 else None)
+            ax.plot(
+                s.position[j, :, 0],
+                s.position[j, :, 1],
+                color="C0",
+                alpha=0.35,
+                lw=0.8,
+                label="flow matching samples" if j == 0 else None,
+            )
         for j, g in enumerate(d["rec_genome"][sel]):
             st = pb.flat(g[None])
-            ax.plot(st.position[0, :, 0], st.position[0, :, 1], color="k", lw=1.8,
-                    label="teacher (both modes)" if j == 0 else None)
+            ax.plot(
+                st.position[0, :, 0],
+                st.position[0, :, 1],
+                color="k",
+                lw=1.8,
+                label="teacher (both modes)" if j == 0 else None,
+            )
         sr = pb.flat(smooth_genomes(reg.predict(context)))
         ax.plot(sr.position[0, :, 0], sr.position[0, :, 1], color="C3", lw=1.5, ls="--", label="regression")
         ax.plot(0, 0, "k^", ms=8)
         ax.plot(*scenario.start[:2], "ko", ms=5)
-        ax.set(title=f"test instance {instance} (teacher {teacher[instance]:.2f})", xlabel="x (m)", ylabel="y (m)", aspect="equal")
+        ax.set(
+            title=f"test instance {instance} (teacher {teacher[instance]:.2f})",
+            xlabel="x (m)",
+            ylabel="y (m)",
+            aspect="equal",
+        )
         ax.legend(fontsize=7)
     ax = axes[3]
     ax.semilogy(np.convolve(log_fm.losses, np.ones(200) / 200, mode="valid"), label="flow matching")

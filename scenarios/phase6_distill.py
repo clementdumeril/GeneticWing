@@ -25,6 +25,10 @@ recorded in flight (``phase5_crosscountry.py --record``), DAgger-style: the
 generator then also sees the aircraft's state (bank, airspeed, C_L;
 ``closedloop.state_features``), level flight for the situations of stage A.
 
+Reads the strip dataset and its command VAE. Writes in ``--out``:
+``ga_train.npz`` (stage A), ``distilled_flow.pt`` (the generator, for
+``phase5_crosscountry.py --flow``), ``distill_summary.txt`` and ``distill.json``.
+
 Run: ``python scenarios/phase6_distill.py --data D/dataset.npz --vae D/physics/command_vae_d16.pt --out D/distill``
 """
 
@@ -41,17 +45,17 @@ from pathlib import Path
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
+import numpy as np
+import torch
 
-from geneticwing.benchmarks import Platform, canonical_scenario, platform  # noqa: E402
-from geneticwing.closedloop import state_features  # noqa: E402
-from geneticwing.evolution import RealGA  # noqa: E402
-from geneticwing.latent import ConditionalVAE, context_dim_of, to_latent  # noqa: E402
-from geneticwing.physvae import fly  # noqa: E402
-from geneticwing.soaring import INFEASIBLE_OFFSET, SoaringProblem  # noqa: E402
-from geneticwing.student import FlowMatchingStudent  # noqa: E402
-from geneticwing.torchsim import SimConfig  # noqa: E402
+from geneticwing.benchmarks import Platform, canonical_scenario, platform
+from geneticwing.closedloop import state_features
+from geneticwing.evolution import RealGA
+from geneticwing.latent import ConditionalVAE, context_dim_of, to_latent
+from geneticwing.physvae import fly
+from geneticwing.soaring import INFEASIBLE_OFFSET, SoaringProblem
+from geneticwing.student import FlowMatchingStudent
+from geneticwing.torchsim import SimConfig
 
 _W: dict = {}
 
@@ -69,12 +73,15 @@ def _sim(plat: Platform) -> SimConfig:
 def _init_worker(vae_state, flow_state, cfg):
     torch.set_num_threads(1)
     c = vae_state["config"]
-    vae = ConditionalVAE(c["dim"], context_dim_of(vae_state), c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu")
+    vae = ConditionalVAE(
+        c["dim"], context_dim_of(vae_state), c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu"
+    )
     vae.load(vae_state)
     flow = None
     if flow_state is not None:
-        flow = FlowMatchingStudent.from_state(flow_state, c["latent_dim"], flow_state.get("context_dim", 6),
-                                              cfg["flow_width"], cfg["flow_depth"])
+        flow = FlowMatchingStudent.from_state(
+            flow_state, c["latent_dim"], flow_state.get("context_dim", 6), cfg["flow_width"], cfg["flow_depth"]
+        )
     plat = _platform(vae_state)
     _W.update(vae=vae, flow=flow, cfg=cfg, sim=_sim(plat), platform=plat)
 
@@ -91,8 +98,9 @@ def _fly_box(x_box, context, problem):
 
 def _search(context, problem, budget, rng, seeds_box):
     """The latent GA (as physvae.command_latent_plan), returning its best point in the unit box too."""
-    result = RealGA(population=50).minimize(lambda x: _fly_box(x, context, problem).fitness,
-                                            _W["vae"].latent_dim, budget, rng, seeds_box)
+    result = RealGA(population=50).minimize(
+        lambda x: _fly_box(x, context, problem).fitness, _W["vae"].latent_dim, budget, rng, seeds_box
+    )
     ev = _fly_box(result.x[None], context, problem)
     return np.asarray(result.x), ev
 
@@ -112,7 +120,9 @@ def _row(ev, k, seconds):
 def solve_train(job):
     instance, context = job
     problem = _problem(context)
-    x, ev = _search(context, problem, _W["cfg"]["budget"], np.random.default_rng(instance), np.full((1, _W["vae"].latent_dim), 0.5))
+    x, ev = _search(
+        context, problem, _W["cfg"]["budget"], np.random.default_rng(instance), np.full((1, _W["vae"].latent_dim), 0.5)
+    )
     return instance, x, float(ev.fitness[0]), float(ev.cost[0])
 
 
@@ -137,7 +147,9 @@ def evaluate_test(job):
     out["distilled x64"] = _row(ev, int(np.argmin(ev.fitness)), time.perf_counter() - t0)
 
     t0 = time.perf_counter()
-    _, ev = _search(context, problem, cfg["short_budget"], np.random.default_rng(instance), flow.sample(condition, 8, rng=rng))
+    _, ev = _search(
+        context, problem, cfg["short_budget"], np.random.default_rng(instance), flow.sample(condition, 8, rng=rng)
+    )
     out[f"distilled + GA {cfg['short_budget']}"] = _row(ev, 0, time.perf_counter() - t0)
 
     t0 = time.perf_counter()
@@ -172,21 +184,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", type=Path, required=True, help="strip dataset (phase3_strip_v2)")
     parser.add_argument("--vae", type=Path, required=True, help="command VAE (physics/command_vae_d16.pt)")
-    parser.add_argument("--out", type=Path, default=Path("results/phase6_distill"))
+    parser.add_argument("--out", type=Path, default=Path("results/phase6_distill"), help="output folder")
     parser.add_argument("--train", type=int, default=3_000, help="training situations solved by the GA")
     parser.add_argument("--budget", type=int, default=3_000, help="GA flights per situation (the target)")
     parser.add_argument("--short-budget", type=int, default=300, help="GA flights after the distilled seeds")
     parser.add_argument("--steps", type=int, default=20_000, help="flow matching training steps")
-    parser.add_argument("--flow-width", type=int, default=256)
-    parser.add_argument("--flow-depth", type=int, default=3)
-    parser.add_argument("--max-test", type=int)
+    parser.add_argument("--flow-width", type=int, default=256, help="hidden width of the generator")
+    parser.add_argument("--flow-depth", type=int, default=3, help="hidden layers of the generator")
+    parser.add_argument("--max-test", type=int, help="number of test situations to run (default: all)")
     parser.add_argument("--cache-from", type=Path, help="ga_train.npz of an earlier run (skips stage A)")
-    parser.add_argument("--inflight", type=Path, nargs="*", default=[],
-                        help="ga_inflight.npz files recorded in flight by phase5_crosscountry.py --record")
-    parser.add_argument("--width", type=int, default=512)
-    parser.add_argument("--depth", type=int, default=3)
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--inflight",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="ga_inflight.npz files recorded in flight by phase5_crosscountry.py --record",
+    )
+    parser.add_argument("--width", type=int, default=512, help="hidden width of the VAE (as trained)")
+    parser.add_argument("--depth", type=int, default=3, help="hidden layers of the VAE (as trained)")
+    parser.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)")
+    parser.add_argument("--device", default="cpu", help="torch device of the training")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
@@ -202,8 +219,14 @@ def main() -> None:
     teacher = dict(zip(d["teacher_instance"].tolist(), d["teacher_best_cost"].tolist()))
     vae_state = torch.load(args.vae, weights_only=False, map_location="cpu")
     latent_dim = vae_state["config"]["latent_dim"]
-    cfg = {"budget": args.budget, "short_budget": args.short_budget, "width": args.width, "depth": args.depth,
-           "flow_width": args.flow_width, "flow_depth": args.flow_depth}
+    cfg = {
+        "budget": args.budget,
+        "short_budget": args.short_budget,
+        "width": args.width,
+        "depth": args.depth,
+        "flow_width": args.flow_width,
+        "flow_depth": args.flow_depth,
+    }
 
     # A. The GA on the training situations (cached).
     cache = args.cache_from or args.out / "ga_train.npz"
@@ -232,8 +255,11 @@ def main() -> None:
     feasible = fits < INFEASIBLE_OFFSET
     teach_train = np.array([teacher.get(int(i), np.nan) for i in done])
     both = feasible & np.isfinite(teach_train)
-    log(f"GA training solutions: {feasible.mean():.0%} feasible, mean cost {np.nanmean(np.where(feasible, costs, np.nan)):.2f} "
-        f"(teacher on the same situations {np.nanmean(teach_train[both]):.2f} vs GA {costs[both].mean():.2f})")
+    log(
+        f"GA training solutions: {feasible.mean():.0%} feasible, "
+        f"mean cost {np.nanmean(np.where(feasible, costs, np.nan)):.2f} "
+        f"(teacher on the same situations {np.nanmean(teach_train[both]):.2f} vs GA {costs[both].mean():.2f})"
+    )
 
     # B. Distill: flow matching from context to the GA's best point.
     contexts = np.array([first[("train", int(i))] for i in done])
@@ -252,8 +278,16 @@ def main() -> None:
             log(f"   + {ok.sum()} GA climb plans recorded in flight ({path})")
     flow = FlowMatchingStudent(latent_dim, conditions.shape[1], args.flow_width, args.flow_depth, device=args.device)
     tlog = flow.fit(targets, conditions, steps=args.steps)
-    log(f"B. flow matching trained on {len(targets)} GA solutions: {tlog.seconds:.0f}s, final loss {np.mean(tlog.losses[-200:]):.3f}")
-    flow_state = {**flow.state(), "width": args.flow_width, "depth": args.flow_depth, "context_dim": conditions.shape[1]}
+    log(
+        f"B. flow matching trained on {len(targets)} GA solutions: {tlog.seconds:.0f}s, "
+        f"final loss {np.mean(tlog.losses[-200:]):.3f}"
+    )
+    flow_state = {
+        **flow.state(),
+        "width": args.flow_width,
+        "depth": args.flow_depth,
+        "context_dim": conditions.shape[1],
+    }
     torch.save(flow_state, args.out / "distilled_flow.pt")
 
     # C. Test.
@@ -264,8 +298,10 @@ def main() -> None:
             results[i] = out
     methods = list(next(iter(results.values())))
     tcost = np.array([teacher[i] for i in test])
-    lines = [f"{len(test)} test situations, teacher mean cost {np.nanmean(tcost):.2f}",
-             f"{'method':<26}{'solved':>8}{'mean cost':>11}{'gap':>8}{'median ms':>11}"]
+    lines = [
+        f"{len(test)} test situations, teacher mean cost {np.nanmean(tcost):.2f}",
+        f"{'method':<26}{'solved':>8}{'mean cost':>11}{'gap':>8}{'median ms':>11}",
+    ]
     summary = {}
     for m in methods:
         rows = [results[i][m] for i in test]
@@ -273,12 +309,21 @@ def main() -> None:
         cost = np.array([r["cost"] if r["feasible"] else np.nan for r in rows])
         gap = np.nanmean(cost - tcost) if ok.any() else float("nan")
         ms = float(np.median([r["ms"] for r in rows]))
-        summary[m] = {"solved": float(ok.mean()), "mean_cost": float(np.nanmean(cost)) if ok.any() else None,
-                      "gap": float(gap), "median_ms": ms}
-        lines.append(f"{m:<26}{100 * ok.mean():>7.0f}%{np.nanmean(cost) if ok.any() else float('nan'):>11.2f}{gap:>8.2f}{ms:>11.0f}")
+        summary[m] = {
+            "solved": float(ok.mean()),
+            "mean_cost": float(np.nanmean(cost)) if ok.any() else None,
+            "gap": float(gap),
+            "median_ms": ms,
+        }
+        lines.append(
+            f"{m:<26}{100 * ok.mean():>7.0f}%{np.nanmean(cost) if ok.any() else float('nan'):>11.2f}"
+            f"{gap:>8.2f}{ms:>11.0f}"
+        )
     text = "\n".join(lines)
     (args.out / "distill_summary.txt").write_text(text)
-    (args.out / "distill.json").write_text(json.dumps({"summary": summary, "per_situation": {str(k): v for k, v in results.items()}}, indent=1))
+    (args.out / "distill.json").write_text(
+        json.dumps({"summary": summary, "per_situation": {str(k): v for k, v in results.items()}}, indent=1)
+    )
     print("\n" + text)
     log(f"done -> {args.out}")
 

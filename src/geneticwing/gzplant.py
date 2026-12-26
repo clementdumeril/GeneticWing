@@ -10,45 +10,67 @@ them; the rotor's lag, drag and torque are the physics'.
 
 The wind (thermals, turbulence) is sampled at the centre of gravity at every RK4 stage and enters the aerodynamics
 as ``gust_b``; u, v, w are then ground-relative.
+
+Frames: positions, velocities, accelerations and winds are ENU at the plant's interface (as everywhere outside
+:mod:`~geneticwing.sixdof` and :mod:`~geneticwing.gzplane`), NED and body FRD inside. Aileron and rudder change sign
+between the autopilot (:mod:`~geneticwing.sixdof`: positive rolls and yaws right) and the physics
+(:mod:`~geneticwing.gzplane`: positive rolls and yaws left).
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from geneticwing import gzplane as gz
+from geneticwing.aircraft import Aircraft
 from geneticwing.sixdof import AutopilotGains, SixDofAirframe, advanced_plane
+from geneticwing.wind.base import WindField
+
+if TYPE_CHECKING:
+    from geneticwing.benchmarks import Platform
 
 
 def gazebo_airframe() -> SixDofAirframe:
     """The autopilot's model of the Gazebo aircraft: :func:`geneticwing.sixdof.advanced_plane` with the mass,
     inertia, gravity and servos of :data:`geneticwing.gzplane.ADVANCED_PLANE`."""
     p = gz.ADVANCED_PLANE
-    return replace(advanced_plane(), name="PX4 Advanced Plane (Gazebo)", mass=p["mass"], jx=p["Ixx"], jy=p["Iyy"],
-                   jz=p["Izz"], g=p["g"], rho=p["rho"], servo_time_constant=p["servo_tau"],
-                   deflection_max=tuple(p["act_max"]), thrust_max=p["motor_constant"] * p["omega_max"] ** 2)
+    return replace(
+        advanced_plane(),
+        name="PX4 Advanced Plane (Gazebo)",
+        mass=p["mass"],
+        jx=p["Ixx"],
+        jy=p["Iyy"],
+        jz=p["Izz"],
+        g=p["g"],
+        rho=p["rho"],
+        servo_time_constant=p["servo_tau"],
+        deflection_max=tuple(p["act_max"]),
+        thrust_max=p["motor_constant"] * p["omega_max"] ** 2,
+    )
 
 
 @dataclass(frozen=True)
 class GazeboAirframe:
     """Marker for :class:`geneticwing.closedloop.LoopConfig.sixdof`: fly with :class:`GazeboPlant`."""
 
-    substep: float = 0.01
+    substep: float = 0.01  # s, RK4 step of the physics and period of the autopilot
 
-    def make_plant(self, gains: AutopilotGains | None = None) -> "GazeboPlant":
+    def make_plant(self, gains: AutopilotGains | None = None) -> GazeboPlant:
+        """A plant of one aircraft, what the closed loop flies."""
         return GazeboPlant(1, gains or AutopilotGains(), self.substep)
 
-    def point_mass(self):
+    def point_mass(self) -> Aircraft:
         """The point-mass aircraft to plan with (situations flown by this plant must use it)."""
         return advanced_plane_platform().aircraft
 
 
 @lru_cache(maxsize=1)
-def advanced_plane_platform():
+def advanced_plane_platform() -> Platform:
     """The Advanced Plane as a :class:`~geneticwing.benchmarks.Platform`: the planners' point mass (mass, area and
     polar of the SDF, C_L max of the trimmed aircraft), its propeller's static thrust (motor constant times the
     maximum rotor speed squared, 21.9 N), situations starting at 10 m/s and limited to 20 m/s (PX4's default
@@ -56,15 +78,20 @@ def advanced_plane_platform():
     from geneticwing.benchmarks import Platform
 
     p = gz.ADVANCED_PLANE
-    return Platform("advanced_plane", gazebo_airframe().point_mass(), float(p["motor_constant"] * p["omega_max"] ** 2),
-                    cruise_airspeed=10.0, airspeed_max=20.0)
+    return Platform(
+        "advanced_plane",
+        gazebo_airframe().point_mass(),
+        float(p["motor_constant"] * p["omega_max"] ** 2),
+        cruise_airspeed=10.0,
+        airspeed_max=20.0,
+    )
 
 
 # our da (rolls right) and dr (yaws right) are the opposite of gzplane's
 _TO_GZ = np.array([1.0, -1.0, -1.0])
 
 
-def _enu_to_ned(v):
+def _enu_to_ned(v: ArrayLike) -> np.ndarray:
     v = np.asarray(v, dtype=float)
     return np.stack([v[..., 1], v[..., 0], -v[..., 2]], axis=-1)
 
@@ -73,53 +100,100 @@ _ned_to_enu = _enu_to_ned
 
 
 class GazeboPlant:
-    def __init__(self, n: int = 1, gains: AutopilotGains = AutopilotGains(), substep: float = 0.01,
-                 params: dict | None = None):
+    """``n`` Advanced Planes flown by their autopilots, stepped by the path tracker of :mod:`geneticwing.simulation`.
+
+    ``params`` replaces the physics' parameters (:data:`geneticwing.gzplane.ADVANCED_PLANE`); the autopilot's model
+    ``af`` stays :func:`gazebo_airframe`. ``Y`` is the state ``(n, 16)`` of :mod:`geneticwing.gzplane`.
+
+    With ``n = 1`` positions, velocities and accelerations are ``(3,)`` and commands scalars, as for
+    :class:`~geneticwing.sixdof.SixDofPlant`; with ``n > 1`` they are ``(n, 3)`` and ``(n,)`` (a scalar command goes
+    to every aircraft).
+
+    ``log`` has the names, units, signs and clock of :class:`~geneticwing.sixdof.SixDofPlant`'s: one sample per
+    tracker step, taken at the start of the step, ``t`` being the time passed to :meth:`step`. Each sample is an
+    array ``(n,)`` (``n = 1`` included), ``da`` and ``dr`` are turned to that module's signs, and ``thrust`` is what
+    the rotor gives (its lag included), not the command.
+    """
+
+    def __init__(
+        self,
+        n: int = 1,
+        gains: AutopilotGains = AutopilotGains(),  # noqa: B008 (a frozen dataclass: sharing it is safe)
+        substep: float = 0.01,
+        params: dict | None = None,
+    ) -> None:
         self.n, self.gains, self.substep = n, gains, substep
         self.sim = gz.AdvancedPlane(n, params)
         self.af = af = gazebo_airframe()
         self.Y: np.ndarray | None = None
-        self.integral = np.zeros((n, 2))  # alpha, bank
+        self.integral = np.zeros((n, 2))  # of the C_L error (in C_L) and of the bank error (rad s), as SixDofPlant
         a = np.linspace(0.0, af.alpha_cl_max, 2001)
         cl_static = af.static_cl(a)
-        protected = float(a[np.searchsorted(cl_static, gains.cl_protect_fraction * float(af.static_cl(af.alpha_cl_max)))])
+        protected = float(
+            a[np.searchsorted(cl_static, gains.cl_protect_fraction * float(af.static_cl(af.alpha_cl_max)))]
+        )
         self.alpha_limit = min(protected, af.alpha_cl_max - gains.alpha_margin)
-        self.log: dict[str, list] = {k: [] for k in ("t", "alpha", "beta", "phi", "p", "q", "r", "de", "da", "dr",
-                                                     "thrust", "saturated", "cl_cmd", "cl")}
+        self.log: dict[str, list] = {
+            k: []
+            for k in (
+                "t",
+                "alpha",
+                "beta",
+                "phi",
+                "p",
+                "q",
+                "r",
+                "de",
+                "da",
+                "dr",
+                "thrust",
+                "saturated",
+                "cl_cmd",
+                "cl",
+            )
+        }
         self._before = None
 
     # -- shapes ---------------------------------------------------------------------------------
-    def _vec(self, x, width=None):
+    def _vec(self, x: ArrayLike, width: int | None = None) -> np.ndarray:
+        """``x`` given to every aircraft: ``(n,)``, or ``(n, width)``."""
         x = np.asarray(x, dtype=float)
         return np.broadcast_to(x, (self.n,) if width is None else (self.n, width)).copy()
 
-    def _out(self, x):
+    def _out(self, x: np.ndarray) -> np.ndarray:
+        """``x`` without its batch axis when there is one aircraft."""
         return x[0] if self.n == 1 else x
 
     # -- wind -----------------------------------------------------------------------------------
-    def _wind_ned(self, wind, Y, t):
+    def _wind_ned(self, wind: WindField, Y: np.ndarray, t: float) -> np.ndarray:
+        """Wind (NED, m/s) at every aircraft's centre of gravity, ``(n, 3)``."""
         p_enu = np.stack([Y[:, gz.YE], Y[:, gz.XN], Y[:, gz.H]], axis=-1)
         return _enu_to_ned(np.reshape(wind(p_enu, t), (self.n, 3)))
 
     @staticmethod
-    def _to_body(Y, v_ned):
+    def _to_body(Y: np.ndarray, v_ned: np.ndarray) -> np.ndarray:
+        """NED vectors ``(n, 3)`` in each aircraft's body axes (FRD)."""
         C = gz.dcm_body_to_ned(Y[:, gz.PHI], Y[:, gz.TH], Y[:, gz.PSI])
         return np.einsum("nji,nj->ni", C, v_ned)
 
     # -- autopilot model (vectorized sixdof.pitch_terms and SixDofPlant._alpha_for_cl) --------------------------------
-    def _pitch_terms(self, alpha, q_hat):
+    def _pitch_terms(self, alpha: ArrayLike, q_hat: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
         af = self.af
         k = af.cp[0] / af.mac
-        a = af.Cem0 + af.Cema * alpha + af.Cemq * q_hat + k * (
-            np.cos(alpha) * (af.CL0 + af.CLa * alpha + af.CLq * q_hat) + np.sin(alpha) * af.CD0)
+        a = (
+            af.Cem0
+            + af.Cema * alpha
+            + af.Cemq * q_hat
+            + k * (np.cos(alpha) * (af.CL0 + af.CLa * alpha + af.CLq * q_hat) + np.sin(alpha) * af.CD0)
+        )
         b = af.Cemde + k * np.cos(alpha) * af.CLde
         return a, b
 
-    def _elevator_feedforward(self, alpha, q_hat):
+    def _elevator_feedforward(self, alpha: ArrayLike, q_hat: ArrayLike) -> np.ndarray:
         a, b = self._pitch_terms(alpha, q_hat)
         return -a / b
 
-    def _alpha_for_cl(self, cl, q_hat):
+    def _alpha_for_cl(self, cl: ArrayLike, q_hat: ArrayLike) -> np.ndarray:
         af = self.af
 
         def total(alpha):
@@ -130,8 +204,12 @@ class GazeboPlant:
         return a0 + (cl - total(a0)) / slope
 
     # -- start ----------------------------------------------------------------------------------
-    def begin(self, p_enu, v_enu, wind, t: float, cl, bank) -> None:
-        """Start from point-mass states (first segment), or carry on if already flying from there."""
+    def begin(
+        self, p_enu: ArrayLike, v_enu: ArrayLike, wind: WindField, t: float, cl: ArrayLike, bank: ArrayLike
+    ) -> None:
+        """Start from point-mass states (first segment), or carry on if already flying from there.
+
+        As :meth:`geneticwing.sixdof.SixDofPlant.begin`; the rotor starts at its minimum speed."""
         p_ned = _enu_to_ned(self._vec(p_enu, 3))
         if self.Y is not None:
             here = np.stack([self.Y[:, gz.XN], self.Y[:, gz.YE], -self.Y[:, gz.H]], axis=-1)
@@ -150,7 +228,7 @@ class GazeboPlant:
         Y = np.zeros((self.n, gz.N_STATE))
         Y[:, gz.XN], Y[:, gz.YE], Y[:, gz.H] = p_ned[:, 0], p_ned[:, 1], -p_ned[:, 2]
         Y[:, gz.PHI], Y[:, gz.TH], Y[:, gz.PSI] = bank, theta, psi
-        Y[:, gz.U:gz.W + 1] = self._to_body(Y, v_ned)  # ground velocity in body axes
+        Y[:, gz.U : gz.W + 1] = self._to_body(Y, v_ned)  # ground velocity in body axes
         omega = af.g * np.tan(bank) / np.maximum(speed, 1.0)  # coordinated turn rate
         Y[:, gz.P] = -omega * np.sin(theta)
         Y[:, gz.Q] = omega * np.sin(bank) * np.cos(theta)
@@ -161,7 +239,9 @@ class GazeboPlant:
         self.integral[:] = 0.0
 
     # -- autopilot ------------------------------------------------------------------------------
-    def _surface_commands(self, Y, F, cl_cmd, bank_cmd, dt):
+    def _surface_commands(
+        self, Y: np.ndarray, F: dict[str, np.ndarray], cl_cmd: np.ndarray, bank_cmd: np.ndarray, dt: float
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Vectorized SixDofPlant._surface_commands; returns gzplane commands [de, da, dr] and saturation flags."""
         af, k = self.af, self.gains
         alpha, beta = F["alpha_cp"], F["beta_cp"]
@@ -184,14 +264,18 @@ class GazeboPlant:
         alpha_trim = self._alpha_for_cl(cl_cmd, q_hat_ff)
         alpha_free = alpha_trim + self.integral[:, 0] / af.CLa
         update = ~((alpha_free >= self.alpha_limit) & (cl_cmd > cl_meas))  # anti-windup at the alpha protection
-        self.integral[:, 0] = np.where(update, np.clip(self.integral[:, 0] + k.k_cl_i * (cl_cmd - cl_meas) * dt,
-                                                       -0.3, 0.3), self.integral[:, 0])
+        self.integral[:, 0] = np.where(
+            update, np.clip(self.integral[:, 0] + k.k_cl_i * (cl_cmd - cl_meas) * dt, -0.3, 0.3), self.integral[:, 0]
+        )
         alpha_cmd = np.minimum(alpha_trim + self.integral[:, 0] / af.CLa, self.alpha_limit)
         q_cmd = q_ff + k.k_alpha * (alpha_cmd - alpha)
-        q_cmd = np.where(alpha > self.alpha_limit, np.minimum(q_cmd, 2.0 * k.k_alpha * (self.alpha_limit - alpha)),
-                         q_cmd)
+        q_cmd = np.where(
+            alpha > self.alpha_limit, np.minimum(q_cmd, 2.0 * k.k_alpha * (self.alpha_limit - alpha)), q_cmd
+        )
         _, control_power = self._pitch_terms(alpha_cmd, q_hat_ff)
-        de = self._elevator_feedforward(alpha_cmd, q_hat_ff) + af.jy * k.k_q * (q_cmd - q) / (qs * af.mac * control_power)
+        de = self._elevator_feedforward(alpha_cmd, q_hat_ff) + af.jy * k.k_q * (q_cmd - q) / (
+            qs * af.mac * control_power
+        )
         # roll
         err_phi = bank_cmd - phi
         self.integral[:, 1] = np.clip(self.integral[:, 1] + err_phi * dt, -0.2, 0.2)
@@ -201,15 +285,21 @@ class GazeboPlant:
         da = -af.Cellp * p_cmd * to_hat / af.Cellda + af.jx * k.k_p * (p_cmd - p) / (qs * af.span * af.Cellda)
         # yaw: coordinated-turn yaw rate and zero sideslip
         r_cmd = omega * np.cos(phi) * np.cos(theta)
-        dr = ((-af.Cenr * r_cmd * to_hat - af.Cenp * p * to_hat - af.Cenda * da) / af.Cendr
-              + af.jz * (k.k_r * (r_cmd - r) + k.k_beta * beta) / (qs * af.span * af.Cendr))
+        dr = (-af.Cenr * r_cmd * to_hat - af.Cenp * p * to_hat - af.Cenda * da) / af.Cendr + af.jz * (
+            k.k_r * (r_cmd - r) + k.k_beta * beta
+        ) / (qs * af.span * af.Cendr)
         cmd = np.stack([de, da, dr], axis=-1)
         lim = np.asarray(af.deflection_max)
         return np.clip(cmd, -lim, lim) * _TO_GZ, np.any(np.abs(cmd) > lim, axis=-1)
 
     # -- one tracker step ---------------------------------------------------------------------------
-    def step(self, wind, t: float, dt: float, cl_cmd, bank_cmd, thrust):
-        """Fly ``dt`` seconds; returns ``(p_enu, v_enu, a_enu at the start)`` of the new state."""
+    def step(
+        self, wind: WindField, t: float, dt: float, cl_cmd: ArrayLike, bank_cmd: ArrayLike, thrust: ArrayLike
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Fly ``dt`` seconds from ``t`` with the commands held (``bank_cmd`` in rad, ``thrust`` in N).
+
+        Returns the new positions and velocities, and the accelerations at the START of the step, all ENU and
+        ground-relative."""
         n_sub = max(1, int(round(dt / self.substep)))
         h = dt / n_sub
         cl_cmd, bank_cmd, thrust = self._vec(cl_cmd), self._vec(bank_cmd), self._vec(thrust)
@@ -236,11 +326,22 @@ class GazeboPlant:
             self.Y = sim.post_step(Y + h / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4))
             if i == 0:
                 acc0 = a1
-                for key, val in (("t", np.full(self.n, ti)), ("alpha", F["alpha_cp"]), ("beta", F["beta_cp"]),
-                                 ("phi", Y[:, gz.PHI]), ("p", Y[:, gz.P]), ("q", Y[:, gz.Q]), ("r", Y[:, gz.R]),
-                                 ("de", Y[:, gz.DE]), ("da", -Y[:, gz.DA]), ("dr", -Y[:, gz.DR]),
-                                 ("thrust", F["T"]), ("saturated", saturated), ("cl_cmd", self._cl[0]),
-                                 ("cl", self._cl[1])):
+                for key, val in (
+                    ("t", np.full(self.n, ti)),
+                    ("alpha", F["alpha_cp"]),
+                    ("beta", F["beta_cp"]),
+                    ("phi", Y[:, gz.PHI]),
+                    ("p", Y[:, gz.P]),
+                    ("q", Y[:, gz.Q]),
+                    ("r", Y[:, gz.R]),
+                    ("de", Y[:, gz.DE]),
+                    ("da", -Y[:, gz.DA]),
+                    ("dr", -Y[:, gz.DR]),
+                    ("thrust", F["T"]),
+                    ("saturated", saturated),
+                    ("cl_cmd", self._cl[0]),
+                    ("cl", self._cl[1]),
+                ):
                     self.log[key].append(np.array(val, dtype=float))
         return self._out(self.position_enu()), self._out(self.velocity_enu()), self._out(_ned_to_enu(acc0))
 
@@ -251,23 +352,31 @@ class GazeboPlant:
             v.pop()
 
     def position_enu(self) -> np.ndarray:
+        """Positions of the centres of gravity ``(n, 3)``, m (batched even with one aircraft)."""
         return np.stack([self.Y[:, gz.YE], self.Y[:, gz.XN], self.Y[:, gz.H]], axis=-1)
 
     def velocity_enu(self) -> np.ndarray:
+        """Velocities relative to the ground ``(n, 3)``, m/s (batched even with one aircraft)."""
         C = gz.dcm_body_to_ned(self.Y[:, gz.PHI], self.Y[:, gz.TH], self.Y[:, gz.PSI])
-        return _ned_to_enu(np.einsum("nij,nj->ni", C, self.Y[:, gz.U:gz.W + 1]))
+        return _ned_to_enu(np.einsum("nij,nj->ni", C, self.Y[:, gz.U : gz.W + 1]))
 
     def summary(self) -> dict[str, float] | list[dict[str, float]]:
-        """Per aircraft: extreme angle of attack, sideslip, roll rate and surfaces, fraction of saturated steps."""
+        """Per aircraft: extreme angle of attack, sideslip, roll rate and surfaces, fraction of saturated steps.
+
+        The keys of :meth:`geneticwing.sixdof.SixDofPlant.summary`; one dict, or a list of ``n`` when ``n > 1``."""
         lg = {k: np.asarray(v, dtype=float) for k, v in self.log.items()}  # (steps, n)
         if lg["t"].size == 0:
             return {} if self.n == 1 else [{} for _ in range(self.n)]
-        rows = [dict(alpha_max_deg=float(np.degrees(lg["alpha"][:, j].max())),
-                     beta_max_deg=float(np.degrees(np.abs(lg["beta"][:, j]).max())),
-                     roll_rate_max_dps=float(np.degrees(np.abs(lg["p"][:, j]).max())),
-                     aileron_max_deg=float(np.degrees(np.abs(lg["da"][:, j]).max())),
-                     elevator_max_deg=float(np.degrees(np.abs(lg["de"][:, j]).max())),
-                     rudder_max_deg=float(np.degrees(np.abs(lg["dr"][:, j]).max())),
-                     saturated_fraction=float(lg["saturated"][:, j].mean()))
-                for j in range(self.n)]
+        rows = [
+            dict(
+                alpha_max_deg=float(np.degrees(lg["alpha"][:, j].max())),
+                beta_max_deg=float(np.degrees(np.abs(lg["beta"][:, j]).max())),
+                roll_rate_max_dps=float(np.degrees(np.abs(lg["p"][:, j]).max())),
+                aileron_max_deg=float(np.degrees(np.abs(lg["da"][:, j]).max())),
+                elevator_max_deg=float(np.degrees(np.abs(lg["de"][:, j]).max())),
+                rudder_max_deg=float(np.degrees(np.abs(lg["dr"][:, j]).max())),
+                saturated_fraction=float(lg["saturated"][:, j].mean()),
+            )
+            for j in range(self.n)
+        ]
         return rows[0] if self.n == 1 else rows

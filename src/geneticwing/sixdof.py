@@ -8,11 +8,18 @@ flown by an airframe that has to roll, pitch and yaw to follow it.
 
 State (12, plus 3 servo positions)
 ----------------------------------
-``x = [p_n, p_e, p_d, u, v, w, phi, theta, psi, p, q, r]``: NED position,
-body-frame velocity (FRD: x forward, y right wing, z down), Euler angles
-(Z-Y-X), body rates. Inputs ``[d_e, d_a, d_r, T]``: elevator, aileron
-(differential, positive rolls right), rudder (positive yaws right), thrust
-along the body x axis.
+``x = [p_n, p_e, p_d, u, v, w, phi, theta, psi, p, q, r]``: NED position (m),
+body-frame velocity (m/s, relative to the ground, not to the air; FRD: x
+forward, y right wing, z down), Euler angles (rad, Z-Y-X), body rates (rad/s).
+Inputs ``[d_e, d_a, d_r, T]``: elevator (rad, positive noses down), aileron
+(rad, differential, positive rolls right), rudder (rad, positive yaws right),
+thrust (N) along the body x axis. :class:`SixDofPlant` integrates 15 states:
+these 12, then the servo positions ``d_e, d_a, d_r``.
+
+Frames: everything in this module is NED and body FRD. The rest of the package
+is ENU (x east, y north, z up); only :class:`SixDofPlant` talks to it, and
+converts with :func:`enu_to_ned` at its boundary. The bank ``phi`` has the sign
+of :mod:`geneticwing.flatness`: positive right wing down.
 
 Equations (Beard and McLain, *Small Unmanned Aircraft*, ch. 3-4)::
 
@@ -26,9 +33,10 @@ Equations (Beard and McLain, *Small Unmanned Aircraft*, ch. 3-4)::
 Aerodynamics: a line-by-line port of gz-sim's ``AdvancedLiftDrag`` system
 (the plugin of PX4's ``gz_advanced_plane``, gz-sim8
 ``src/systems/advanced_lift_drag/AdvancedLiftDrag.cc``): angle of attack and
-sideslip from the air velocity at the centre of gravity, the linear
-coefficient build-up below stall blended by a sigmoid into a flat-plate model
-above it, body-rate and control derivatives, forces in the stability frame,
+sideslip from the air velocity at the centre of pressure (the centre of gravity
+when ``cp`` is zero, as for the SB-XC estimate), the linear coefficient
+build-up below stall blended by a sigmoid into a flat-plate model above it,
+body-rate and control derivatives, forces in the stability frame,
 moments in the body frame. Three deliberate differences, all documented on
 :class:`SixDofAirframe`:
 
@@ -52,8 +60,11 @@ import math
 from dataclasses import dataclass, field, replace
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from geneticwing.aircraft import GRAVITY, SBXC_APPROX, Aircraft
+from geneticwing.simulation import TrackerConfig
+from geneticwing.wind.base import WindField
 
 # State indices
 PN, PE, PD, U, V, W, PHI, THETA, PSI, P, Q, R = range(12)
@@ -64,7 +75,9 @@ INPUT_NAMES = ("d_e", "d_a", "d_r", "T")
 
 @dataclass(frozen=True)
 class SixDofAirframe:
-    """Mass, inertia, geometry and aerodynamic derivatives (stability axes, per radian).
+    """Mass, inertia, geometry and aerodynamic derivatives (per radian).
+
+    Lift and drag act along the stability axes, the side force and the moments along the body axes (FRD).
 
     Coefficient names follow the PX4 plugin: ``C`` + force or moment (``L, D, Y``
     or ``ell, em, en``) + variable (``a`` alpha, ``b`` beta, ``p q r`` body
@@ -81,7 +94,7 @@ class SixDofAirframe:
     area: float  # m^2
     span: float  # m
     mac: float  # m
-    oswald: float
+    oswald: float  # span efficiency e of the induced drag
     # longitudinal
     CL0: float
     CLa: float
@@ -130,18 +143,20 @@ class SixDofAirframe:
     deflection_max: tuple[float, float, float] = (np.radians(20.0), np.radians(20.0), np.radians(30.0))
     servo_time_constant: float = 0.05  # s
     servo_rate_max: float = np.radians(300.0)  # rad/s
-    thrust_max: float = 15.0  # N
+    thrust_max: float = 15.0  # N, informative: the plant flies the thrust it is given
     notes: dict = field(default_factory=dict, compare=False)
 
-    def static_cl(self, alpha):
-        """The plugin's blended lift curve (no rates, no surfaces)."""
+    def static_cl(self, alpha: ArrayLike) -> np.ndarray:
+        """The plugin's blended lift curve at ``alpha`` (rad): no rates, no surfaces."""
         alpha = np.asarray(alpha, dtype=float)
         sigma = np.vectorize(lambda a: stall_blend(self, a))(alpha)
-        return (1 - sigma) * (self.CL0 + self.CLa * alpha) + sigma * 2 * np.sign(alpha) * np.sin(alpha) ** 2 * np.cos(alpha)
+        return (1 - sigma) * (self.CL0 + self.CLa * alpha) + sigma * 2 * np.sign(alpha) * np.sin(alpha) ** 2 * np.cos(
+            alpha
+        )
 
     @property
     def alpha_cl_max(self) -> float:
-        """Angle of attack of the blended curve's maximum lift (the stall the autopilot protects)."""
+        """Angle of attack (rad) of the blended curve's maximum lift (the stall the autopilot protects)."""
         a = np.linspace(0.0, self.alpha_stall + 0.2, 2001)
         return float(a[np.argmax(self.static_cl(a))])
 
@@ -151,18 +166,28 @@ class SixDofAirframe:
 
     @property
     def weight(self) -> float:
+        """Weight, N."""
         return self.mass * self.g
 
     def point_mass(self) -> Aircraft:
-        """The point-mass aircraft with the same mass, area and polar."""
-        return Aircraft(name=self.name + " (point mass)", mass=self.mass, wing_area=self.area, cd0=self.CD0,
-                        k=1.0 / (np.pi * self.aspect_ratio * self.oswald),
-                        cl_max=float(trimmed_cl(self, np.linspace(0.0, self.alpha_cl_max, 400)).max()),
-                        rho=self.rho, g=self.g)
+        """The point-mass aircraft with the same mass, area and polar, its C_L max that of the trimmed airframe
+        (:func:`trimmed_cl`)."""
+        return Aircraft(
+            name=self.name + " (point mass)",
+            mass=self.mass,
+            wing_area=self.area,
+            cd0=self.CD0,
+            k=1.0 / (np.pi * self.aspect_ratio * self.oswald),
+            cl_max=float(trimmed_cl(self, np.linspace(0.0, self.alpha_cl_max, 400)).max()),
+            rho=self.rho,
+            g=self.g,
+        )
 
 
 # -- SB-XC estimate --------------------------------------------------------------------------
-def sbxc_estimated(static_margin: float = 0.10, dihedral_deg: float = 4.0, inertia_scale: float = 1.0) -> SixDofAirframe:
+def sbxc_estimated(
+    static_margin: float = 0.10, dihedral_deg: float = 4.0, inertia_scale: float = 1.0
+) -> SixDofAirframe:
     """SB-XC derivatives from textbook formulas (Nelson, *Flight Stability and Automatic Control*, ch. 2-5).
 
     Known: mass 4.22 kg, wing area 1.068 m^2, aspect ratio 19.8 (Model
@@ -236,19 +261,57 @@ def sbxc_estimated(static_margin: float = 0.10, dihedral_deg: float = 4.0, inert
     k = inertia_scale
 
     return SixDofAirframe(
-        name="SB-XC (estimated 6-DOF)", mass=ac.mass, jx=k * jx, jy=k * jy, jz=k * jz, jxz=0.0,
-        area=S, span=b, mac=mac, oswald=e,
-        CL0=CL0, CLa=CLa, CLq=CLq, CLde=CLde, CD0=ac.cd0, CDq=0.0,
-        Cem0=Cem0, Cema=Cema, Cemq=Cemq, Cemde=Cemde,
-        CYb=CYb, CYp=CYp, CYr=CYr, CYdr=CYdr,
-        Cellb=Cellb, Cellp=Cellp, Cellr=Cellr, Cellda=Cellda, Celldr=Celldr,
-        Cenb=Cenb, Cenp=Cenp, Cenr=Cenr, Cenda=Cenda, Cendr=Cendr,
+        name="SB-XC (estimated 6-DOF)",
+        mass=ac.mass,
+        jx=k * jx,
+        jy=k * jy,
+        jz=k * jz,
+        jxz=0.0,
+        area=S,
+        span=b,
+        mac=mac,
+        oswald=e,
+        CL0=CL0,
+        CLa=CLa,
+        CLq=CLq,
+        CLde=CLde,
+        CD0=ac.cd0,
+        CDq=0.0,
+        Cem0=Cem0,
+        Cema=Cema,
+        Cemq=Cemq,
+        Cemde=Cemde,
+        CYb=CYb,
+        CYp=CYp,
+        CYr=CYr,
+        CYdr=CYdr,
+        Cellb=Cellb,
+        Cellp=Cellp,
+        Cellr=Cellr,
+        Cellda=Cellda,
+        Celldr=Celldr,
+        Cenb=Cenb,
+        Cenp=Cenp,
+        Cenr=Cenr,
+        Cenda=Cenda,
+        Cendr=Cendr,
         # control drag: the strip wing's 0.1 per (local delta C_L)^2, times each surface's local lift slope and
         # share of the reference area
-        CDde2=0.1 * (a_h * tau) ** 2 * s_h / S, CDda2=0.1 * (a_w * 0.45) ** 2 * 0.3, CDdr2=0.1 * (a_v * tau_r) ** 2 * s_v / S,
-        alpha_stall=_blend_midpoint(CL0, CLa, ac.cl_max, 50.0), rho=ac.rho,
-        notes=dict(tail_arm=l_t, s_h=s_h, s_v=s_v, c_root=c_root, static_margin=static_margin,
-                   dihedral_deg=dihedral_deg, a_w=a_w, cl_cruise=cl_cruise),
+        CDde2=0.1 * (a_h * tau) ** 2 * s_h / S,
+        CDda2=0.1 * (a_w * 0.45) ** 2 * 0.3,
+        CDdr2=0.1 * (a_v * tau_r) ** 2 * s_v / S,
+        alpha_stall=_blend_midpoint(CL0, CLa, ac.cl_max, 50.0),
+        rho=ac.rho,
+        notes=dict(
+            tail_arm=l_t,
+            s_h=s_h,
+            s_v=s_v,
+            c_root=c_root,
+            static_margin=static_margin,
+            dihedral_deg=dihedral_deg,
+            a_w=a_w,
+            cl_cruise=cl_cruise,
+        ),
     )
 
 
@@ -274,6 +337,7 @@ def advanced_plane() -> SixDofAirframe:
 
     Joint limits +-0.78 rad on every surface. The motor model's ``motorConstant * maxRotVelocity^2`` would give
     105 N of thrust; kept at 15 N here, a realistic figure for a 1 kg airframe (thrust is not exercised by gliding).
+    The Gazebo plant (:mod:`geneticwing.gzplant`) uses 21.9 N, the thrust at PX4's rotor speed limit, 1600 rad/s.
     """
     s0 = dict(CL=-0.011940, CD=-0.000059, CY=0.000171, Cell=-0.003331, Cem=0.001498, Cen=-0.000057)
     s1 = dict(CL=-0.011940, CD=-0.000059, CY=-0.000171, Cell=0.003331, Cem=0.001498, Cen=0.000057)
@@ -288,16 +352,49 @@ def advanced_plane() -> SixDofAirframe:
 
     area, ar = 0.34, 6.5
     return SixDofAirframe(
-        name="PX4 Advanced Plane", mass=1.0, jx=0.197563, jy=0.1458929, jz=0.1477, jxz=0.0,
-        area=area, span=math.sqrt(area * ar), mac=0.22, oswald=0.97,
-        CL0=0.15188, CLa=5.015, CLq=7.971792, CLde=elevator("CL"), CD0=0.029, CDq=0.055166,
-        Cem0=0.075, Cema=-0.463966, Cemq=-12.140140, Cemde=elevator("Cem"),
-        CYb=-0.258244, CYp=0.065861, CYr=0.230299, CYdr=s3["CY"] * DEG,
-        Cellb=-0.039250, Cellp=-0.487407, Cellr=0.078165, Cellda=aileron("Cell"), Celldr=s3["Cell"] * DEG,
-        Cenb=0.100826, Cenp=-0.040416, Cenr=-0.089947, Cenda=aileron("Cen"), Cendr=s3["Cen"] * DEG,
-        CDde=elevator("CD"), CYda=aileron("CY"), cp=(-0.12, 0.0, 0.0),
-        alpha_stall=0.3391428111, M=15.0, Cema_stall=0.0, rho=1.2041,
-        deflection_max=(0.78, 0.78, 0.78), thrust_max=15.0,
+        name="PX4 Advanced Plane",
+        mass=1.0,
+        jx=0.197563,
+        jy=0.1458929,
+        jz=0.1477,
+        jxz=0.0,
+        area=area,
+        span=math.sqrt(area * ar),
+        mac=0.22,
+        oswald=0.97,
+        CL0=0.15188,
+        CLa=5.015,
+        CLq=7.971792,
+        CLde=elevator("CL"),
+        CD0=0.029,
+        CDq=0.055166,
+        Cem0=0.075,
+        Cema=-0.463966,
+        Cemq=-12.140140,
+        Cemde=elevator("Cem"),
+        CYb=-0.258244,
+        CYp=0.065861,
+        CYr=0.230299,
+        CYdr=s3["CY"] * DEG,
+        Cellb=-0.039250,
+        Cellp=-0.487407,
+        Cellr=0.078165,
+        Cellda=aileron("Cell"),
+        Celldr=s3["Cell"] * DEG,
+        Cenb=0.100826,
+        Cenp=-0.040416,
+        Cenr=-0.089947,
+        Cenda=aileron("Cen"),
+        Cendr=s3["Cen"] * DEG,
+        CDde=elevator("CD"),
+        CYda=aileron("CY"),
+        cp=(-0.12, 0.0, 0.0),
+        alpha_stall=0.3391428111,
+        M=15.0,
+        Cema_stall=0.0,
+        rho=1.2041,
+        deflection_max=(0.78, 0.78, 0.78),
+        thrust_max=15.0,
         notes=dict(source="PX4-gazebo-models advanced_plane/model.sdf", motor_thrust_max_sdf=8.54858e-06 * 3500.0**2),
     )
 
@@ -323,15 +420,25 @@ def _blend_midpoint(cl0: float, cla: float, cl_max: float, m: float) -> float:
 # -- kinematics --------------------------------------------------------------------------------
 def rotation(phi: float, theta: float, psi: float) -> np.ndarray:
     """Body (FRD) -> NED rotation matrix, Z-Y-X Euler angles."""
-    cf, sf, ct, st, cp, sp = math.cos(phi), math.sin(phi), math.cos(theta), math.sin(theta), math.cos(psi), math.sin(psi)
-    return np.array([
-        [ct * cp, sf * st * cp - cf * sp, cf * st * cp + sf * sp],
-        [ct * sp, sf * st * sp + cf * cp, cf * st * sp - sf * cp],
-        [-st, sf * ct, cf * ct],
-    ])
+    cf, sf, ct, st, cp, sp = (
+        math.cos(phi),
+        math.sin(phi),
+        math.cos(theta),
+        math.sin(theta),
+        math.cos(psi),
+        math.sin(psi),
+    )
+    return np.array(
+        [
+            [ct * cp, sf * st * cp - cf * sp, cf * st * cp + sf * sp],
+            [ct * sp, sf * st * sp + cf * cp, cf * st * sp - sf * cp],
+            [-st, sf * ct, cf * ct],
+        ]
+    )
 
 
-def enu_to_ned(v: np.ndarray) -> np.ndarray:
+def enu_to_ned(v: ArrayLike) -> np.ndarray:
+    """World vector ``(..., 3)`` from ENU (the package) to NED (this module): swap x and y, flip z."""
     v = np.asarray(v, dtype=float)
     return np.stack([v[..., 1], v[..., 0], -v[..., 2]], axis=-1)
 
@@ -342,31 +449,38 @@ ned_to_enu = enu_to_ned  # the swap is its own inverse
 # -- aerodynamics (port of gz-sim AdvancedLiftDrag) -------------------------------------------
 @dataclass
 class AirData:
-    airspeed: float  # in the lift-drag plane, as the plugin
-    alpha: float
-    beta: float
-    qbar: float
+    """Air data as the plugin computes them, at the centre of pressure."""
+
+    airspeed: float  # m/s, in the lift-drag plane (body x-z): the sideslip component does not count
+    alpha: float  # rad, atan2(w, u) of the air-relative velocity
+    beta: float  # rad, atan2(v, u) (not asin(v / V)), positive with the wind from the right
+    qbar: float  # Pa, dynamic pressure of ``airspeed``
 
 
 def air_data(af: SixDofAirframe, x: np.ndarray, wind_ned: np.ndarray) -> AirData:
+    """Air data of the state ``x`` in the wind ``wind_ned`` (m/s, the air's velocity in NED)."""
     rot = rotation(x[PHI], x[THETA], x[PSI])
-    ur, vr, wr = x[U:W + 1] - rot.T @ wind_ned
+    ur, vr, wr = x[U : W + 1] - rot.T @ wind_ned
     if af.cp != (0.0, 0.0, 0.0):  # the plugin's air velocity at the centre of pressure: + omega x cp
-        ur, vr, wr = np.array([ur, vr, wr]) + np.cross(x[P:R + 1], af.cp)
+        ur, vr, wr = np.array([ur, vr, wr]) + np.cross(x[P : R + 1], af.cp)
     speed = math.sqrt(ur * ur + wr * wr)
     return AirData(speed, math.atan2(wr, ur), math.atan2(vr, ur), 0.5 * af.rho * speed * speed)
 
 
 def stall_blend(af: SixDofAirframe, alpha: float) -> float:
-    """The plugin's sigmoid: 0 in the linear range, 1 beyond +-alpha_stall."""
+    """The plugin's sigmoid: 0 in the linear range, about 0.5 at +-alpha_stall, 1 beyond."""
     a = min(af.M * (alpha + af.alpha_stall), 50.0)
     b = min(-af.M * (alpha - af.alpha_stall), 50.0)
     ea, eb = math.exp(a), math.exp(b)
     return (1.0 + eb + ea) / ((1.0 + eb) * (1.0 + ea))
 
 
-def aero_wrench(af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, wind_ned: np.ndarray):
-    """Aerodynamic force (body frame, N) and moment (body frame, N m), and the air data."""
+def aero_wrench(
+    af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, wind_ned: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, AirData]:
+    """Aerodynamic force (body FRD, N) and moment about the centre of gravity (body FRD, N m), and the air data.
+
+    ``surfaces``: ``[d_e, d_a, d_r]`` in rad, signs as in the module docstring."""
     ad = air_data(af, x, wind_ned)
     if ad.airspeed < 1e-6:
         return np.zeros(3), np.zeros(3), ad
@@ -381,8 +495,9 @@ def aero_wrench(af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, wind_ne
     cl = (1.0 - sigma) * (af.CL0 + af.CLa * alpha) + sigma * 2.0 * math.copysign(1.0, alpha) * sa * sa * ca
     cl += af.CLde * de
     cd_fp = 2.0 / (1.0 + math.exp(af.CD_fp_k1 + af.CD_fp_k2 * max(af.aspect_ratio, 1.0 / af.aspect_ratio)))
-    cd = ((1.0 - sigma) * (af.CD0 + cl * cl / (math.pi * af.aspect_ratio * af.oswald))
-          + sigma * abs(cd_fp * (0.5 - 0.5 * math.cos(2.0 * alpha))))
+    cd = (1.0 - sigma) * (af.CD0 + cl * cl / (math.pi * af.aspect_ratio * af.oswald)) + sigma * abs(
+        cd_fp * (0.5 - 0.5 * math.cos(2.0 * alpha))
+    )
     cd += af.CDde2 * de * de + af.CDda2 * da * da + af.CDdr2 * dr * dr + af.CDde * de
     cy = af.CYb * beta + af.CYdr * dr + af.CYda * da
 
@@ -410,15 +525,25 @@ def aero_wrench(af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, wind_ne
 
 
 # -- equations of motion -------------------------------------------------------------------------
-def _gammas(af: SixDofAirframe):
+def _gammas(af: SixDofAirframe) -> tuple[float, ...]:
+    """Beard and McLain's Gamma_1 to Gamma_8 of the rotational dynamics with a product of inertia Jxz."""
     g = af.jx * af.jz - af.jxz**2
-    return (af.jxz * (af.jx - af.jy + af.jz) / g, (af.jz * (af.jz - af.jy) + af.jxz**2) / g, af.jz / g,
-            af.jxz / g, (af.jz - af.jx) / af.jy, af.jxz / af.jy, ((af.jx - af.jy) * af.jx + af.jxz**2) / g,
-            af.jx / g)
+    return (
+        af.jxz * (af.jx - af.jy + af.jz) / g,
+        (af.jz * (af.jz - af.jy) + af.jxz**2) / g,
+        af.jz / g,
+        af.jxz / g,
+        (af.jz - af.jx) / af.jy,
+        af.jxz / af.jy,
+        ((af.jx - af.jy) * af.jx + af.jxz**2) / g,
+        af.jx / g,
+    )
 
 
-def derivatives(af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, thrust: float, wind_ned: np.ndarray):
-    """``x_dot`` of the 12 rigid-body states, and the inertial (NED) acceleration."""
+def derivatives(
+    af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, thrust: float, wind_ned: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``x_dot`` of the 12 rigid-body states, and the inertial acceleration (NED, m/s^2, gravity included)."""
     force, moment, _ = aero_wrench(af, x, surfaces, wind_ned)
     phi, theta, psi = x[PHI], x[THETA], x[PSI]
     sf, cf, st, ct = math.sin(phi), math.cos(phi), math.sin(theta), math.cos(theta)
@@ -428,8 +553,8 @@ def derivatives(af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, thrust:
     g1, g2, g3, g4, g5, g6, g7, g8 = _gammas(af)
     ell, em, en = moment
     xdot = np.empty(12)
-    xdot[PN:PD + 1] = rot @ x[U:W + 1]
-    xdot[U:W + 1] = np.array([r * v - q * w, p * w - r * u, q * u - p * v]) + force / af.mass
+    xdot[PN : PD + 1] = rot @ x[U : W + 1]
+    xdot[U : W + 1] = np.array([r * v - q * w, p * w - r * u, q * u - p * v]) + force / af.mass
     xdot[PHI] = p + (q * sf + r * cf) * math.tan(theta)
     xdot[THETA] = q * cf - r * sf
     xdot[PSI] = (q * sf + r * cf) / ct
@@ -440,10 +565,11 @@ def derivatives(af: SixDofAirframe, x: np.ndarray, surfaces: np.ndarray, thrust:
 
 
 # -- trim and linearization -------------------------------------------------------------------------
-def trim_glide(af: SixDofAirframe, airspeed: float, thrust: float = 0.0):
+def trim_glide(af: SixDofAirframe, airspeed: float, thrust: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """Steady straight flight at ``airspeed`` in still air: ``(x0, u0)`` with every derivative but position at zero.
 
-    Unknowns: alpha, elevator and path angle (thrust given). Lateral states are zero.
+    ``x0`` has the 12 rigid-body states, ``u0 = [d_e, d_a, d_r, T]``. Unknowns: alpha, elevator and path angle
+    (thrust given). Lateral states are zero.
     """
     from scipy.optimize import least_squares
 
@@ -466,8 +592,10 @@ def trim_glide(af: SixDofAirframe, airspeed: float, thrust: float = 0.0):
     return x0, np.concatenate([s0, [thrust]])
 
 
-def linearize(af: SixDofAirframe, x0: np.ndarray, u0: np.ndarray, eps: float = 1e-6):
-    """``A = df/dx`` (12 x 12) and ``B = df/du`` (12 x 4) by central differences, still air."""
+def linearize(af: SixDofAirframe, x0: np.ndarray, u0: np.ndarray, eps: float = 1e-6) -> tuple[np.ndarray, np.ndarray]:
+    """``A = df/dx`` (12 x 12) and ``B = df/du`` (12 x 4) by central differences, still air.
+
+    Rows and columns in the order of ``STATE_NAMES`` and ``INPUT_NAMES``."""
 
     def f(x, u):
         return derivatives(af, x, u[:3], u[3], np.zeros(3))[0]
@@ -491,7 +619,7 @@ def pitch_terms(af: SixDofAirframe, alpha: float, q_hat: float = 0.0) -> tuple[f
     return a, b
 
 
-def trimmed_cl(af: SixDofAirframe, alpha):
+def trimmed_cl(af: SixDofAirframe, alpha: ArrayLike) -> np.ndarray:
     """The lift coefficient at ``alpha`` once the elevator holds it (static, no rates): the elevator's lift
     (a tail download, usually) included. Its maximum is the C_L the airframe can really fly."""
     alpha = np.atleast_1d(np.asarray(alpha, dtype=float))
@@ -518,16 +646,16 @@ class AutopilotGains:
     commanded angular acceleration into a deflection.
     """
 
-    k_alpha: float = 6.0
+    k_alpha: float = 6.0  # 1/s, angle-of-attack error -> pitch rate
     k_cl_i: float = 3.0  # 1/s, integral of the lift-coefficient error
     alpha_margin: float = np.radians(1.0)  # alpha protection below the angle of maximum lift
     cl_protect_fraction: float = 0.9  # ... and at most the alpha of this fraction of C_L max (the tracker's limit)
-    k_q: float = 10.0
-    k_phi: float = 2.5
-    k_phi_i: float = 0.3
-    k_p: float = 8.0
+    k_q: float = 10.0  # 1/s, pitch-rate error -> pitch acceleration
+    k_phi: float = 2.5  # 1/s, bank error -> roll rate
+    k_phi_i: float = 0.3  # 1/s^2, integral of the bank error -> roll rate
+    k_p: float = 8.0  # 1/s, roll-rate error -> roll acceleration
     roll_rate_max: float = np.radians(20.0)  # with margin: full aileron rolls the SB-XC estimate at ~32 deg/s at 9 m/s
-    k_r: float = 4.0
+    k_r: float = 4.0  # 1/s, yaw-rate error -> yaw acceleration
     k_beta: float = 6.0  # 1/s^2 of yaw acceleration per rad of sideslip
     n_min: float = 0.5  # load-factor floor
     pitch_down_max: float = np.radians(30.0)  # beyond it, pull up at n_pull_up
@@ -535,7 +663,7 @@ class AutopilotGains:
     bank_max: float = np.radians(45.0)
 
 
-def sixdof_tracker(base):
+def sixdof_tracker(base: TrackerConfig) -> TrackerConfig:
     """The path tracker retuned for the 6-DOF airframe: cross-track gains 0.05 / 0.3 and airspeed gain 0.4
     (the point mass's 0.3 / 1.0 / 0.8 drive a 20 deg/s roll into a lateral oscillation that ends in a spiral;
     tuned on weather-family situations 600-615, every flight held)."""
@@ -548,24 +676,64 @@ class SixDofPlant:
     The tracker hands over ``(C_L, bank, thrust)`` every tracker step; the
     autopilot runs at every substep (``substep`` seconds, RK4). Position and
     velocity come back in the tracker's ENU frame, ground-relative.
+
+    ``log`` maps each name to a list with one sample per tracker step, taken at
+    the start of the step (its first substep):
+
+    * ``t``: s, the time passed to :meth:`step`. In a closed loop that is the
+      clock of the segment being flown, which restarts at 0 at every replan;
+    * ``alpha, beta``: rad, :class:`AirData`; ``phi``: rad; ``p, q, r``: rad/s;
+    * ``de, da, dr``: rad, servo positions (not the commands);
+    * ``thrust``: N, as commanded (this plant has no motor lag);
+    * ``saturated``: whether a surface command exceeded its deflection limit;
+    * ``cl_cmd, cl``: the commanded C_L after the envelope protections, and the
+      one measured from the aerodynamic force.
     """
 
-    def __init__(self, airframe: SixDofAirframe, gains: AutopilotGains = AutopilotGains(), substep: float = 0.01):
+    def __init__(
+        self, airframe: SixDofAirframe, gains: AutopilotGains = AutopilotGains(), substep: float = 0.01
+    ) -> None:
         self.af, self.gains, self.substep = airframe, gains, substep
         self.x: np.ndarray | None = None  # 15: 12 rigid-body states + 3 servo positions
-        self.integral = np.zeros(2)  # alpha, bank
+        self.integral = np.zeros(2)  # of the C_L error (in C_L, already times k_cl_i) and of the bank error (rad s)
         # protect the same C_L as the point mass's tracker (a fraction of C_L max), a degree below max lift at most
         a = np.linspace(0.0, airframe.alpha_cl_max, 2001)
-        protected = float(a[np.searchsorted(airframe.static_cl(a), gains.cl_protect_fraction * float(airframe.static_cl(airframe.alpha_cl_max)))])
+        protected = float(
+            a[
+                np.searchsorted(
+                    airframe.static_cl(a), gains.cl_protect_fraction * float(airframe.static_cl(airframe.alpha_cl_max))
+                )
+            ]
+        )
         self.alpha_limit = min(protected, airframe.alpha_cl_max - gains.alpha_margin)
-        self.log: dict[str, list] = {k: [] for k in ("t", "alpha", "beta", "phi", "p", "q", "r", "de", "da", "dr",
-                                                     "thrust", "saturated", "cl_cmd", "cl")}
+        self.log: dict[str, list] = {
+            k: []
+            for k in (
+                "t",
+                "alpha",
+                "beta",
+                "phi",
+                "p",
+                "q",
+                "r",
+                "de",
+                "da",
+                "dr",
+                "thrust",
+                "saturated",
+                "cl_cmd",
+                "cl",
+            )
+        }
 
     # -- start ----------------------------------------------------------------------------------
-    def begin(self, p_enu, v_enu, wind, t: float, cl: float, bank: float) -> None:
-        """Start from a point-mass state (first segment), or carry on if already flying from there."""
+    def begin(self, p_enu: np.ndarray, v_enu: np.ndarray, wind: WindField, t: float, cl: float, bank: float) -> None:
+        """Start from a point-mass state (first segment), or carry on if already flying from there.
+
+        ``p_enu`` (m) and ``v_enu`` (m/s, relative to the ground) in ENU, ``bank`` in rad, positive right wing down.
+        The airframe starts at the trimmed angle of attack for ``cl``, at the coordinated turn's body rates."""
         p_ned = enu_to_ned(p_enu)
-        if self.x is not None and np.linalg.norm(self.x[PN:PD + 1] - p_ned) < 1e-6:
+        if self.x is not None and np.linalg.norm(self.x[PN : PD + 1] - p_ned) < 1e-6:
             return
         af = self.af
         w_ned = enu_to_ned(wind(np.asarray(p_enu, float), t))
@@ -576,12 +744,16 @@ class SixDofPlant:
         alpha = self._alpha_for_cl(cl, 0.0)
         theta = gamma + alpha * math.cos(bank)
         x = np.zeros(15)
-        x[PN:PD + 1] = p_ned
+        x[PN : PD + 1] = p_ned
         x[PHI], x[THETA], x[PSI] = bank, theta, psi
         rot = rotation(bank, theta, psi)
-        x[U:W + 1] = rot.T @ (v_air + w_ned)  # ground (inertial) velocity in body axes
+        x[U : W + 1] = rot.T @ (v_air + w_ned)  # ground (inertial) velocity in body axes
         omega = af.g * math.tan(bank) / max(speed, 1.0)  # coordinated turn rate
-        x[P], x[Q], x[R] = -omega * math.sin(theta), omega * math.sin(bank) * math.cos(theta), omega * math.cos(bank) * math.cos(theta)
+        x[P], x[Q], x[R] = (
+            -omega * math.sin(theta),
+            omega * math.sin(bank) * math.cos(theta),
+            omega * math.cos(bank) * math.cos(theta),
+        )
         x[DE] = self._elevator_feedforward(alpha, x[Q] * af.mac / (2 * speed))
         self.x = x
         self.integral[:] = 0.0
@@ -605,7 +777,10 @@ class SixDofPlant:
         return a0 + (cl - total(a0)) / slope
 
     # -- autopilot ----------------------------------------------------------------------------------
-    def _surface_commands(self, x, cl_cmd, bank_cmd, wind_ned, dt):
+    def _surface_commands(
+        self, x: np.ndarray, cl_cmd: float, bank_cmd: float, wind_ned: np.ndarray, dt: float
+    ) -> tuple[np.ndarray, bool]:
+        """The autopilot: ``[d_e, d_a, d_r]`` (rad) clipped to the deflection limits, and whether any was beyond."""
         af, k = self.af, self.gains
         ad = air_data(af, x, wind_ned)
         speed = max(ad.airspeed, 3.0)
@@ -636,8 +811,9 @@ class SixDofPlant:
         if ad.alpha > self.alpha_limit:  # the protection overrides the turn's feedforward
             q_cmd = min(q_cmd, 2.0 * k.k_alpha * (self.alpha_limit - ad.alpha))
         _, control_power = self._pitch_terms(alpha_cmd, q_hat_ff)
-        de = (self._elevator_feedforward(alpha_cmd, q_hat_ff)
-              + af.jy * k.k_q * (q_cmd - x[Q]) / (qbar * af.area * af.mac * control_power))
+        de = self._elevator_feedforward(alpha_cmd, q_hat_ff) + af.jy * k.k_q * (q_cmd - x[Q]) / (
+            qbar * af.area * af.mac * control_power
+        )
         # roll
         err_phi = bank_cmd - phi
         self.integral[1] = np.clip(self.integral[1] + err_phi * dt, -0.2, 0.2)
@@ -645,17 +821,22 @@ class SixDofPlant:
         p_cmd += -omega * math.sin(theta)
         to_hat = af.span / (2.0 * speed)
         # rate feedforward (PX4's FF gain): the deflection that balances roll damping at the commanded rate
-        da = (-af.Cellp * p_cmd * to_hat / af.Cellda
-              + af.jx * k.k_p * (p_cmd - x[P]) / (qbar * af.area * af.span * af.Cellda))
+        da = -af.Cellp * p_cmd * to_hat / af.Cellda + af.jx * k.k_p * (p_cmd - x[P]) / (
+            qbar * af.area * af.span * af.Cellda
+        )
         # yaw: coordinated-turn yaw rate and zero sideslip, the aileron's adverse yaw and the yaw damping fed forward
         r_cmd = omega * math.cos(phi) * math.cos(theta)
-        dr = ((-af.Cenr * r_cmd * to_hat - af.Cenp * x[P] * to_hat - af.Cenda * da) / af.Cendr
-              + af.jz * (k.k_r * (r_cmd - x[R]) + k.k_beta * ad.beta) / (qbar * af.area * af.span * af.Cendr))
+        dr = (-af.Cenr * r_cmd * to_hat - af.Cenp * x[P] * to_hat - af.Cenda * da) / af.Cendr + af.jz * (
+            k.k_r * (r_cmd - x[R]) + k.k_beta * ad.beta
+        ) / (qbar * af.area * af.span * af.Cendr)
         cmd = np.array([de, da, dr])
         lim = np.asarray(af.deflection_max)
         return np.clip(cmd, -lim, lim), bool(np.any(np.abs(cmd) > lim))
 
-    def _rates(self, x, cmd, thrust, wind_ned):
+    def _rates(
+        self, x: np.ndarray, cmd: np.ndarray, thrust: float, wind_ned: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """``x_dot`` of the 15 states (servos: first order, rate-limited), and the NED acceleration."""
         af = self.af
         xdot = np.empty(15)
         xdot[:12], acc = derivatives(af, x[:12], x[12:], thrust, wind_ned)
@@ -663,15 +844,20 @@ class SixDofPlant:
         return xdot, acc
 
     # -- one tracker step ---------------------------------------------------------------------------
-    def step(self, wind, t: float, dt: float, cl_cmd: float, bank_cmd: float, thrust: float):
-        """Fly ``dt`` seconds; returns ``(p_enu, v_enu, a_enu at the start)`` of the new state."""
+    def step(
+        self, wind: WindField, t: float, dt: float, cl_cmd: float, bank_cmd: float, thrust: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Fly ``dt`` seconds from ``t`` with the commands held (``bank_cmd`` in rad, ``thrust`` in N).
+
+        Returns the new position and velocity, and the acceleration at the START of the step (as
+        :func:`geneticwing.simulation.rk4_step`), all ENU and ground-relative."""
         n = max(1, int(round(dt / self.substep)))
         h = dt / n
         acc0 = None
         self._before = (self.x.copy(), self.integral.copy())
 
         def wind_ned_at(x, time):
-            return enu_to_ned(wind(ned_to_enu(x[PN:PD + 1]), time))
+            return enu_to_ned(wind(ned_to_enu(x[PN : PD + 1]), time))
 
         for i in range(n):
             ti = t + i * h
@@ -688,10 +874,22 @@ class SixDofPlant:
             if i == 0:
                 acc0 = a1
                 ad = air_data(self.af, x, wind_ned_at(x, ti))
-                for key, val in (("t", ti), ("alpha", ad.alpha), ("beta", ad.beta), ("phi", x[PHI]), ("p", x[P]),
-                                 ("q", x[Q]), ("r", x[R]), ("de", x[DE]), ("da", x[DA]), ("dr", x[DR]),
-                                 ("thrust", thrust), ("saturated", saturated), ("cl_cmd", self._cl[0]),
-                                 ("cl", self._cl[1])):
+                for key, val in (
+                    ("t", ti),
+                    ("alpha", ad.alpha),
+                    ("beta", ad.beta),
+                    ("phi", x[PHI]),
+                    ("p", x[P]),
+                    ("q", x[Q]),
+                    ("r", x[R]),
+                    ("de", x[DE]),
+                    ("da", x[DA]),
+                    ("dr", x[DR]),
+                    ("thrust", thrust),
+                    ("saturated", saturated),
+                    ("cl_cmd", self._cl[0]),
+                    ("cl", self._cl[1]),
+                ):
                     self.log[key].append(val)
         return self.position_enu(), self.velocity_enu(), ned_to_enu(acc0)
 
@@ -704,20 +902,26 @@ class SixDofPlant:
             v.pop()
 
     def position_enu(self) -> np.ndarray:
-        return ned_to_enu(self.x[PN:PD + 1])
+        """Position of the centre of gravity, m."""
+        return ned_to_enu(self.x[PN : PD + 1])
 
     def velocity_enu(self) -> np.ndarray:
+        """Velocity relative to the ground, m/s."""
         rot = rotation(self.x[PHI], self.x[THETA], self.x[PSI])
-        return ned_to_enu(rot @ self.x[U:W + 1])
+        return ned_to_enu(rot @ self.x[U : W + 1])
 
     def summary(self) -> dict[str, float]:
+        """Extremes over the logged samples (degrees, degrees per second; absolute values except the angle of
+        attack) and the fraction of them with a saturated surface command. Empty before the first step."""
         lg = {k: np.asarray(v, dtype=float) for k, v in self.log.items()}
         if lg["t"].size == 0:
             return {}
-        return dict(alpha_max_deg=float(np.degrees(lg["alpha"].max())),
-                    beta_max_deg=float(np.degrees(np.abs(lg["beta"]).max())),
-                    roll_rate_max_dps=float(np.degrees(np.abs(lg["p"]).max())),
-                    aileron_max_deg=float(np.degrees(np.abs(lg["da"]).max())),
-                    elevator_max_deg=float(np.degrees(np.abs(lg["de"]).max())),
-                    rudder_max_deg=float(np.degrees(np.abs(lg["dr"]).max())),
-                    saturated_fraction=float(lg["saturated"].mean()))
+        return dict(
+            alpha_max_deg=float(np.degrees(lg["alpha"].max())),
+            beta_max_deg=float(np.degrees(np.abs(lg["beta"]).max())),
+            roll_rate_max_dps=float(np.degrees(np.abs(lg["p"]).max())),
+            aileron_max_deg=float(np.degrees(np.abs(lg["da"]).max())),
+            elevator_max_deg=float(np.degrees(np.abs(lg["de"]).max())),
+            rudder_max_deg=float(np.degrees(np.abs(lg["dr"]).max())),
+            saturated_fraction=float(lg["saturated"].mean()),
+        )

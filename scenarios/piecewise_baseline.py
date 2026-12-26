@@ -22,8 +22,11 @@ GAs: the real-coded GA of the latent study (population 50), and the Zohdi GA
 with the solar-sail paper's settings (30 strings, 10 parents, 10 offspring, 10
 new random strings each generation).
 
-Run: ``python scenarios/piecewise_baseline.py --data results/phase3_strip/dataset.npz
---vae results/phase3_strip/physics/command_vae_d16.pt --workers 4``
+Reads the strip dataset and its command VAE (by default those of
+``results/phase3_strip``). Writes ``runs.json`` and ``summary.txt`` in ``--out``;
+``--merge`` rebuilds them from several partial runs.
+
+Run: ``python scenarios/piecewise_baseline.py --workers 4``
 """
 
 from __future__ import annotations
@@ -54,8 +57,9 @@ HORIZON = 60.0
 
 def sim_config(dt: float = 0.4, knots: int = KNOTS) -> SimConfig:
     # The teacher's margins, as phase3_physics.py --margins: every method faces the same feasible set.
-    return SimConfig(SBXC_APPROX, dt=dt, knots=knots, cl_limit=0.75, bank_max_deg=38.0, load_max=2.1,
-                     thrust_max=0.8 * MOTOR_THRUST)
+    return SimConfig(
+        SBXC_APPROX, dt=dt, knots=knots, cl_limit=0.75, bank_max_deg=38.0, load_max=2.1, thrust_max=0.8 * MOTOR_THRUST
+    )
 
 
 def piecewise_commands(x: np.ndarray, segments: int, variable: bool, knots: int = KNOTS) -> np.ndarray:
@@ -99,8 +103,10 @@ GAS = {
 }
 
 # (gene space, GA) pairs: the real-coded GA on every space, the Zohdi GA on the latent and piecewise ones.
-RUNS = [(s, "real-coded GA") for s in ("latent d=16", "piecewise 4", "piecewise 6", "piecewise 10", "piecewise 6 var",
-                                       "raw commands")]
+RUNS = [
+    (s, "real-coded GA")
+    for s in ("latent d=16", "piecewise 4", "piecewise 6", "piecewise 10", "piecewise 6 var", "raw commands")
+]
 RUNS += [(s, "Zohdi GA") for s in ("latent d=16", "piecewise 6", "piecewise 6 var")]
 
 
@@ -114,8 +120,9 @@ def _init_worker(state, cfg):
 
         torch.set_num_threads(1)
         c = state["config"]
-        _VAE = ConditionalVAE(c["dim"], cfg["context_dim"], c["latent_dim"], cfg["width"], cfg["depth"], c["beta"],
-                              device="cpu")
+        _VAE = ConditionalVAE(
+            c["dim"], cfg["context_dim"], c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu"
+        )
         _VAE.load(state)
 
 
@@ -133,31 +140,47 @@ def evaluate_instance(job):
         # samples from this stream first, so its numbers match this one's in distribution, not draw for draw.)
         rng = np.random.default_rng(instance if seed == 0 else [instance, seed])
         t0 = time.perf_counter()
-        res = GAS[ga]().minimize(lambda x: fly(decode(x, context), context, sim, problem).fitness, dim,
-                                 _CFG["budget"], rng, seeds)
+        res = GAS[ga]().minimize(
+            lambda x, decode=decode: fly(decode(x, context), context, sim, problem).fitness,
+            dim,
+            _CFG["budget"],
+            rng,
+            seeds,
+        )
         ev = fly(decode(res.x[None], context), context, sim, problem)
         f, c = float(ev.fitness[0]), float(ev.cost[0])
-        out[f"{space} | {ga}"] = {"feasible": bool(f < INFEASIBLE_OFFSET), "cost": c if f < INFEASIBLE_OFFSET else None,
-                                  "genes": dim, "evaluations": res.evaluations, "s": time.perf_counter() - t0,
-                                  "curve": [(int(e), float(b)) for e, b in res.history[:: max(1, len(res.history) // 30)]]}
+        out[f"{space} | {ga}"] = {
+            "feasible": bool(f < INFEASIBLE_OFFSET),
+            "cost": c if f < INFEASIBLE_OFFSET else None,
+            "genes": dim,
+            "evaluations": res.evaluations,
+            "s": time.perf_counter() - t0,
+            "curve": [(int(e), float(b)) for e, b in res.history[:: max(1, len(res.history) // 30)]],
+        }
     return instance, seed, out
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--data", type=Path, default=Path("results/phase3_strip/dataset.npz"))
-    parser.add_argument("--vae", type=Path, default=Path("results/phase3_strip/physics/command_vae_d16.pt"),
-                        help="the command VAE; pass --vae '' to skip the latent methods (no torch needed)")
+    parser.add_argument(
+        "--data", type=Path, default=Path("results/phase3_strip/dataset.npz"), help="merged --strip dataset"
+    )
+    parser.add_argument(
+        "--vae",
+        type=Path,
+        default=Path("results/phase3_strip/physics/command_vae_d16.pt"),
+        help="the command VAE; pass --vae '' to skip the latent methods (no torch needed)",
+    )
     parser.add_argument("--only", nargs="+", help="gene spaces to run (default: all)")
     parser.add_argument("--merge", type=Path, nargs="+", help="only merge these runs.json files and summarize")
-    parser.add_argument("--out", type=Path, default=Path("results/piecewise_baseline"))
-    parser.add_argument("--budget", type=int, default=3_000)
+    parser.add_argument("--out", type=Path, default=Path("results/piecewise_baseline"), help="output folder")
+    parser.add_argument("--budget", type=int, default=3_000, help="simulated flights per GA run")
     parser.add_argument("--seeds", type=int, default=1, help="independent GA runs per climb")
-    parser.add_argument("--max-test", type=int)
-    parser.add_argument("--dt", type=float, default=0.4)
-    parser.add_argument("--width", type=int, default=512)
-    parser.add_argument("--depth", type=int, default=3)
-    parser.add_argument("--workers", type=int, default=min(4, os.cpu_count()))
+    parser.add_argument("--max-test", type=int, help="number of test situations to run (default: all)")
+    parser.add_argument("--dt", type=float, default=0.4, help="simulator time step, s")
+    parser.add_argument("--width", type=int, default=512, help="hidden width of the VAE (as trained)")
+    parser.add_argument("--depth", type=int, default=3, help="hidden layers of the VAE (as trained)")
+    parser.add_argument("--workers", type=int, default=min(4, os.cpu_count()), help="parallel processes")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
@@ -182,25 +205,39 @@ def main() -> None:
     test_mask = d["rec_split"] == "test"
     test = [i for i in sorted(set(d["rec_instance"][test_mask].tolist())) if np.isfinite(teacher[i])][: args.max_test]
     contexts = {i: d["rec_heading_context"][test_mask & (d["rec_instance"] == i)][0] for i in test}
-    print(f"{len(test)} test climbs, teacher mean cost {np.mean([teacher[i] for i in test]):.2f}, "
-          f"{len(RUNS)} methods x {args.seeds} seed(s), budget {args.budget}", flush=True)
+    print(
+        f"{len(test)} test climbs, teacher mean cost {np.mean([teacher[i] for i in test]):.2f}, "
+        f"{len(RUNS)} methods x {args.seeds} seed(s), budget {args.budget}",
+        flush=True,
+    )
 
     state = None
     if args.vae and str(args.vae) not in ("", "."):
         import torch
 
         state = torch.load(args.vae, map_location="cpu", weights_only=False)
-    cfg = {"context_dim": len(next(iter(contexts.values()))), "width": args.width, "depth": args.depth,
-           "dt": args.dt, "budget": args.budget, "only": args.only}
+    cfg = {
+        "context_dim": len(next(iter(contexts.values()))),
+        "width": args.width,
+        "depth": args.depth,
+        "dt": args.dt,
+        "budget": args.budget,
+        "only": args.only,
+    }
     jobs = [(i, contexts[i], s) for s in range(args.seeds) for i in test]
     rows = []
     with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker, initargs=(state, cfg)) as pool:
         for n, (i, s, out) in enumerate(pool.map(evaluate_instance, jobs, chunksize=1), 1):
             rows.append({"instance": i, "seed": s, "teacher": teacher[i], "methods": out})
             (args.out / "runs.json").write_text(json.dumps(rows))
-            print(f"[{time.perf_counter() - start:6.0f}s] {n}/{len(jobs)} climb {i} seed {s}: "
-                  + ", ".join(f"{m.split(' | ')[0]}/{m.split(' | ')[1][:4]} "
-                              + (f"{r['cost']:.2f}" if r["feasible"] else "inf") for m, r in out.items()), flush=True)
+            print(
+                f"[{time.perf_counter() - start:6.0f}s] {n}/{len(jobs)} climb {i} seed {s}: "
+                + ", ".join(
+                    f"{m.split(' | ')[0]}/{m.split(' | ')[1][:4]} " + (f"{r['cost']:.2f}" if r["feasible"] else "inf")
+                    for m, r in out.items()
+                ),
+                flush=True,
+            )
 
     summary = summarize(rows)
     print("\n" + summary)
@@ -211,17 +248,21 @@ def main() -> None:
 def summarize(rows) -> str:
     methods = list(rows[0]["methods"])
     t = np.array([r["teacher"] for r in rows])
-    lines = [f"{len({r['instance'] for r in rows})} climbs x {len({r['seed'] for r in rows})} seed(s), "
-             f"teacher mean cost {t.mean():.2f}",
-             f"{'gene space | GA':<36}{'genes':>6}{'solved':>8}{'mean cost':>11}{'vs teacher':>12}{'beats teacher':>15}"
-             f"{'s / plan':>10}"]
+    lines = [
+        f"{len({r['instance'] for r in rows})} climbs x {len({r['seed'] for r in rows})} seed(s), "
+        f"teacher mean cost {t.mean():.2f}",
+        f"{'gene space | GA':<36}{'genes':>6}{'solved':>8}{'mean cost':>11}{'vs teacher':>12}{'beats teacher':>15}"
+        f"{'s / plan':>10}",
+    ]
     for m in methods:
         rs = [r["methods"][m] for r in rows]
         ok = np.array([x["feasible"] for x in rs])
         cost = np.array([x["cost"] if x["feasible"] else np.nan for x in rs])
-        lines.append(f"{m:<36}{rs[0]['genes']:>6}{100 * ok.mean():>7.0f}%{np.nanmean(cost):>11.2f}"
-                     f"{np.nanmean(cost - t):>12.2f}{100 * np.mean(ok & (cost < t)):>14.0f}%"
-                     f"{np.median([x['s'] for x in rs]):>10.1f}")
+        lines.append(
+            f"{m:<36}{rs[0]['genes']:>6}{100 * ok.mean():>7.0f}%{np.nanmean(cost):>11.2f}"
+            f"{np.nanmean(cost - t):>12.2f}{100 * np.mean(ok & (cost < t)):>14.0f}%"
+            f"{np.median([x['s'] for x in rs]):>10.1f}"
+        )
     return "\n".join(lines)
 
 

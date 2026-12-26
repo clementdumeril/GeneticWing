@@ -11,7 +11,11 @@ holds by construction. Methods on the held-out test situations:
 * Physics latent GA       - GA (population 50) over the latent vector
 * Physics latent GA + NLP - the same, then the best flight fitted to a genome and polished
 
-Run: ``python scenarios/phase3_physics.py --data results/phase3/dataset.npz``
+Reads the dataset of ``phase3_dataset.py``, whose aircraft it keeps. Writes
+``command_vae_d<latent size>.pt`` (the VAE every later phase loads),
+``physics_summary.txt`` and ``physics_summary.json`` in ``--out``.
+
+Run: ``python scenarios/phase3_physics.py --data results/phase3/dataset.npz --margins``
 """
 
 from __future__ import annotations
@@ -38,14 +42,18 @@ _CFG: dict = {}
 
 def _sim_config(args) -> SimConfig:
     # margins: the teacher's constraint margins (benchmarks.with_margins), same feasible set as the teacher
-    return platform(args.get("platform", "sbxc")).sim_config(bool(args.get("margins")), dt=args["dt"], knots=args["knots"])
+    return platform(args.get("platform", "sbxc")).sim_config(
+        bool(args.get("margins")), dt=args["dt"], knots=args["knots"]
+    )
 
 
 def _init_worker(state, cfg):
     global _VAE, _CFG
     torch.set_num_threads(1)
     c = state["config"]
-    _VAE = ConditionalVAE(c["dim"], cfg["context_dim"], c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu")
+    _VAE = ConditionalVAE(
+        c["dim"], cfg["context_dim"], c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu"
+    )
     _VAE.load(state)
     _CFG = cfg
 
@@ -81,13 +89,22 @@ def evaluate_instance(job):
     out["VAE prior x64"] = _row(ev.fitness[k], ev.cost[k], time.perf_counter() - t0)
 
     t0 = time.perf_counter()
-    f, c, _ = command_latent_search(_VAE, context, sim, _CFG["search_budget"], rng, np.zeros((1, _VAE.latent_dim)),
-                                    **overrides)
+    f, c, _ = command_latent_search(
+        _VAE, context, sim, _CFG["search_budget"], rng, np.zeros((1, _VAE.latent_dim)), **overrides
+    )
     out["Physics latent GA"] = _row(f, c, time.perf_counter() - t0)
 
     t0 = time.perf_counter()
-    f, c, _ = command_latent_search(_VAE, context, sim, _CFG["search_budget"], np.random.default_rng(instance),
-                                    np.zeros((1, _VAE.latent_dim)), nlp_budget=_CFG["nlp_budget"], **overrides)
+    f, c, _ = command_latent_search(
+        _VAE,
+        context,
+        sim,
+        _CFG["search_budget"],
+        np.random.default_rng(instance),
+        np.zeros((1, _VAE.latent_dim)),
+        nlp_budget=_CFG["nlp_budget"],
+        **overrides,
+    )
     out["Physics latent GA + NLP"] = _row(f, c, time.perf_counter() - t0)
     return instance, out
 
@@ -125,25 +142,30 @@ def _cpu_state(vae: ConditionalVAE) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--data", type=Path, default=Path("results/phase3/dataset.npz"))
-    parser.add_argument("--out", type=Path, default=Path("results/phase3_physics"))
-    parser.add_argument("--latent-dims", type=int, nargs="+", default=[16])
-    parser.add_argument("--knots", type=int, default=61)
-    parser.add_argument("--dt", type=float, default=0.4)
-    parser.add_argument("--beta", type=float, default=0.1)
-    parser.add_argument("--width", type=int, default=512)
-    parser.add_argument("--depth", type=int, default=3)
-    parser.add_argument("--steps", type=int, default=20_000)
-    parser.add_argument("--max-train", type=int)
-    parser.add_argument("--max-test", type=int)
-    parser.add_argument("--search-budget", type=int, default=3_000)
-    parser.add_argument("--nlp-budget", type=int, default=2_000)
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
-    parser.add_argument("--threads", type=int, default=8)
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--data", type=Path, default=Path("results/phase3/dataset.npz"), help="dataset of phase3_dataset.py"
+    )
+    parser.add_argument("--out", type=Path, default=Path("results/phase3_physics"), help="output folder")
+    parser.add_argument("--latent-dims", type=int, nargs="+", default=[16], help="one VAE per latent size")
+    parser.add_argument("--knots", type=int, default=61, help="command knots over the 60 s climb")
+    parser.add_argument("--dt", type=float, default=0.4, help="simulator time step, s")
+    parser.add_argument("--beta", type=float, default=0.1, help="weight of the VAE's KL term")
+    parser.add_argument("--width", type=int, default=512, help="hidden width of the VAE")
+    parser.add_argument("--depth", type=int, default=3, help="hidden layers of the VAE")
+    parser.add_argument("--steps", type=int, default=20_000, help="training steps per VAE")
+    parser.add_argument("--max-train", type=int, help="training instances to use (default: all)")
+    parser.add_argument("--max-test", type=int, help="number of test situations to run (default: all)")
+    parser.add_argument("--search-budget", type=int, default=3_000, help="simulated flights per GA search")
+    parser.add_argument("--nlp-budget", type=int, default=2_000, help="evaluations per SLSQP run")
+    parser.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)")
+    parser.add_argument("--threads", type=int, default=8, help="torch threads while training")
+    parser.add_argument("--device", default="cpu", help="torch device of the training")
     parser.add_argument("--strip", action="store_true", help="score every method with the strip-theory wing")
-    parser.add_argument("--margins", action="store_true",
-                        help="bound the commands by the teacher's margins instead of the nominal limits")
+    parser.add_argument(
+        "--margins",
+        action="store_true",
+        help="bound the commands by the teacher's margins instead of the nominal limits",
+    )
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(args.threads)
@@ -167,19 +189,38 @@ def main() -> None:
         sel = test_mask & (d["rec_instance"] == i)
         ctx = d["rec_heading_context"][sel][0]
         test_jobs.append((i, ctx, teacher_commands(d["rec_genome"][sel], d["rec_heading_context"][sel], sim)))
-    print(f"[{time.perf_counter() - start:5.0f}s] {len(units)} teacher command sequences ({units.shape[1]} values), "
-          f"{len(test)} test situations, teacher test cost {np.mean([teacher[i] for i in test]):.2f}", flush=True)
+    print(
+        f"[{time.perf_counter() - start:5.0f}s] {len(units)} teacher command sequences ({units.shape[1]} values), "
+        f"{len(test)} test situations, teacher test cost {np.mean([teacher[i] for i in test]):.2f}",
+        flush=True,
+    )
 
-    cfg = {"context_dim": contexts.shape[1], "width": args.width, "depth": args.depth, "dt": args.dt,
-           "knots": args.knots, "margins": args.margins, "strip": args.strip, "platform": plat,
-           "search_budget": args.search_budget, "nlp_budget": args.nlp_budget}
+    cfg = {
+        "context_dim": contexts.shape[1],
+        "width": args.width,
+        "depth": args.depth,
+        "dt": args.dt,
+        "knots": args.knots,
+        "margins": args.margins,
+        "strip": args.strip,
+        "platform": plat,
+        "search_budget": args.search_budget,
+        "nlp_budget": args.nlp_budget,
+    }
     rows, report = {}, {"args": {k: str(v) for k, v in vars(args).items()}, "results": {}}
     for latent_dim in args.latent_dims:
-        vae = ConditionalVAE(units.shape[1], contexts.shape[1], latent_dim, args.width, args.depth, args.beta, device=args.device)
+        vae = ConditionalVAE(
+            units.shape[1], contexts.shape[1], latent_dim, args.width, args.depth, args.beta, device=args.device
+        )
         log = vae.fit(units_all, contexts_all, steps=args.steps)
-        print(f"[{time.perf_counter() - start:5.0f}s] command VAE d={latent_dim}: {log.seconds:.0f}s, "
-              f"loss {np.mean(log.losses[-200:]):.2f}", flush=True)
-        with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker, initargs=(_cpu_state(vae), cfg)) as pool:
+        print(
+            f"[{time.perf_counter() - start:5.0f}s] command VAE d={latent_dim}: {log.seconds:.0f}s, "
+            f"loss {np.mean(log.losses[-200:]):.2f}",
+            flush=True,
+        )
+        with ProcessPoolExecutor(
+            max_workers=args.workers, initializer=_init_worker, initargs=(_cpu_state(vae), cfg)
+        ) as pool:
             results = dict(pool.map(evaluate_instance, test_jobs, chunksize=1))
         tags = (", margins" if args.margins else "") + (", strip" if args.strip else "")
         stage = summarize(results, teacher, f"physics d={latent_dim}{tags}")
@@ -188,8 +229,10 @@ def main() -> None:
         torch.save({**vae.state(), "platform": plat}, args.out / f"command_vae_d{latent_dim}.pt")
         print(format_rows(stage), flush=True)
 
-    summary = (f"{len(test)} test situations, teacher mean cost {np.mean([teacher[i] for i in test]):.2f}\n\n"
-               + format_rows(rows))
+    summary = (
+        f"{len(test)} test situations, teacher mean cost {np.mean([teacher[i] for i in test]):.2f}\n\n"
+        + format_rows(rows)
+    )
     print("\n" + summary)
     (args.out / "physics_summary.txt").write_text(summary)
     (args.out / "physics_summary.json").write_text(json.dumps(report, indent=1))

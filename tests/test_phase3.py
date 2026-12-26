@@ -1,5 +1,8 @@
+"""The S1 family, genome fitting, and the flow matching and regression students."""
+
 import numpy as np
 import pytest
+import torch
 
 from geneticwing.benchmarks import CONTEXT_NAMES, s1_family
 from geneticwing.seeding import direct_genome, fit_genome
@@ -39,6 +42,7 @@ def test_standardizer_round_trip():
     np.testing.assert_allclose(s.inverse(s.forward(x)), x)
 
 
+@pytest.mark.slow
 def test_flow_matching_learns_two_modes_that_regression_averages():
     # One context, two equally likely answers: +0.8 and +0.2 on every gene.
     rng = np.random.default_rng(0)
@@ -95,3 +99,37 @@ def test_margins_tighten_every_limit():
     assert tight.cl_margin < scenario.cl_margin and tight.bank_max_deg < scenario.bank_max_deg
     assert tight.load_max < scenario.load_max and tight.thrust_max < scenario.thrust_max
     assert tight.brake_capacity < scenario.brake_capacity
+
+
+def test_same_seed_gives_the_same_student_and_samples():
+    rng = np.random.default_rng(0)
+    x, c = rng.uniform(size=(64, 5)), rng.normal(size=(64, 2))
+
+    def samples(seed, sampling_seed):
+        fm = FlowMatchingStudent(5, 2, width=32, depth=2, seed=seed, device="cpu")
+        fm.fit(x, c, steps=20)
+        return fm.sample(np.zeros(2), 6, rng=np.random.default_rng(sampling_seed))
+
+    first = samples(0, 1)
+    np.testing.assert_allclose(samples(0, 1), first, atol=1e-5)
+    assert np.max(np.abs(samples(0, 2) - first)) > 1e-2  # other noise
+    assert np.max(np.abs(samples(3, 1) - first)) > 1e-3  # other weights
+
+
+def test_a_saved_generator_samples_the_same(tmp_path):
+    """Written as phase6_distill writes it; its size is read from the file, not from load_distilled's defaults."""
+    from geneticwing.closedloop import load_distilled
+
+    rng = np.random.default_rng(1)
+    flow = FlowMatchingStudent(4, 9, width=48, depth=2, device="cpu")  # 9 terms: context and aircraft state
+    flow.fit(rng.uniform(size=(64, 4)), rng.normal(size=(64, 9)), steps=20)
+    path = tmp_path / "distilled_flow.pt"
+    torch.save({**flow.state(), "width": 48, "depth": 2, "context_dim": 9}, path)
+
+    loaded = load_distilled(path, latent_dim=4)
+    assert loaded.context_dim == 9
+    condition = rng.normal(size=9)
+    np.testing.assert_array_equal(
+        loaded.sample(condition, 8, rng=np.random.default_rng(2)),
+        flow.sample(condition, 8, rng=np.random.default_rng(2)),
+    )

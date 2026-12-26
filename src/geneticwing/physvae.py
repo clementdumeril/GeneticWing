@@ -23,6 +23,8 @@ like an ordinary VAE. The searches fly with the NumPy twin,
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from geneticwing.benchmarks import SBXC, canonical_scenario, mirror, platform_for
@@ -35,13 +37,19 @@ from geneticwing.soaring import Evaluation, SoaringProblem
 from geneticwing.torchsim import SimConfig, simulate_flights
 
 
-def _limits(cfg: SimConfig):
+def _limits(cfg: SimConfig) -> tuple[float, float, float]:
+    """Largest C_L, bank (rad) and thrust (N) a decoded command can take."""
     ac = cfg.aircraft
     return cfg.safety * cfg.cl_limit * ac.cl_max, cfg.safety * np.radians(cfg.bank_max_deg), cfg.thrust_max
 
 
 def to_unit_commands(commands: np.ndarray, cfg: SimConfig) -> np.ndarray:
-    """Physical commands ``(..., knots, 3)`` -> flat unit-box vectors ``(..., knots * 3)``."""
+    """Physical commands ``(..., knots, 3)`` -> flat unit-box vectors ``(..., knots * 3)``.
+
+    The last axis is C_L, bank (rad, positive right wing down) and thrust (N),
+    each scaled by its limit; bank 0 is 0.5, and values beyond the limits are
+    clipped.
+    """
     cl_max, bank_max, thrust_max = _limits(cfg)
     u = np.stack(
         [commands[..., 0] / cl_max, (commands[..., 1] / bank_max + 1.0) / 2.0, commands[..., 2] / thrust_max],
@@ -51,12 +59,13 @@ def to_unit_commands(commands: np.ndarray, cfg: SimConfig) -> np.ndarray:
 
 
 def from_unit_commands(u: np.ndarray, cfg: SimConfig) -> np.ndarray:
+    """Inverse of :func:`to_unit_commands`: ``(..., knots * 3)`` -> ``(..., knots, 3)``."""
     cl_max, bank_max, thrust_max = _limits(cfg)
     u = np.clip(np.asarray(u), 0.0, 1.0).reshape(*np.shape(u)[:-1], cfg.knots, 3)
     return np.stack([u[..., 0] * cl_max, (2.0 * u[..., 1] - 1.0) * bank_max, u[..., 2] * thrust_max], axis=-1)
 
 
-def mirror_commands(contexts: np.ndarray, unit_commands: np.ndarray):
+def mirror_commands(contexts: np.ndarray, unit_commands: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Left/right mirror: lateral context terms and bank change sign (bank unit x -> 1 - x)."""
     c, _ = mirror(contexts, np.zeros((len(contexts), 3)))
     u = unit_commands.copy()
@@ -65,7 +74,11 @@ def mirror_commands(contexts: np.ndarray, unit_commands: np.ndarray):
 
 
 def teacher_commands(genomes: np.ndarray, contexts: np.ndarray, cfg: SimConfig) -> np.ndarray:
-    """The commands flying each teacher trajectory, read off by the flat map at the knots."""
+    """The commands flying each teacher trajectory, read off by the flat map at the knots.
+
+    ``genomes`` ``(n, dim)`` with their heading-frame ``contexts`` ``(n, 6 or 7)``
+    -> unit-box commands ``(n, knots * 3)``, the VAE's training vectors.
+    """
     knot_t = np.linspace(0.0, cfg.horizon, cfg.knots)
     ac = cfg.aircraft
     out = np.empty((len(genomes), cfg.knots, 3))
@@ -83,6 +96,8 @@ def fly(unit_commands: np.ndarray, context: np.ndarray, cfg: SimConfig, problem:
 
     Flights are scored up to the problem's horizon, which may be shorter than
     the simulator's (a plan made in flight aims at the flight's end).
+    ``unit_commands`` is ``(P, knots * 3)`` or one vector; the trajectories are
+    kept in the evaluation's ``state``.
     """
     t, p, v, a = simulate_flights(from_unit_commands(np.atleast_2d(unit_commands), cfg), context, cfg)
     n = int(np.searchsorted(t, problem.scenario.horizon + 1e-9))
@@ -102,9 +117,13 @@ def command_latent_plan(
     seeds_z: np.ndarray | None = None,
 ) -> tuple[Evaluation, np.ndarray, np.ndarray]:
     """GA over the command VAE's latent vector: the best flight (state kept, canonical frame), its unit
-    commands, and its point in the GA's unit box (``to_latent`` of it is the latent vector)."""
+    commands, and its point in the GA's unit box (``to_latent`` of it is the latent vector).
 
-    def objective(x):
+    ``budget`` counts flights; ``seeds_z`` ``(n, latent_dim)`` are latent vectors to start from. Only
+    ``vae.latent_dim`` and ``vae.decode`` are used, so the closed loop passes a wrapper that fixes the first
+    knot. All draws come from ``rng``."""
+
+    def objective(x: np.ndarray) -> np.ndarray:
         return fly(vae.decode(to_latent(x), context), context, cfg, problem).fitness
 
     seeds = None if seeds_z is None else to_box(seeds_z)
@@ -121,8 +140,8 @@ def command_latent_search(
     rng: np.random.Generator,
     seeds_z: np.ndarray | None = None,
     nlp_budget: int = 0,
-    **scenario_overrides,
-):
+    **scenario_overrides: Any,
+) -> tuple[float, float, bool]:
     """GA over the latent vector of the command VAE; every individual is flown by the simulator.
 
     With ``nlp_budget``, the best flight is fitted to a genome and polished by
@@ -130,7 +149,9 @@ def command_latent_search(
     (``turn_radius_min``, ``strip_wing``). Returns ``(fitness, cost, feasible)``
     of the final trajectory.
     """
-    problem = SoaringProblem(canonical_scenario(context, platform_for(cfg.aircraft, default=SBXC), **scenario_overrides))
+    problem = SoaringProblem(
+        canonical_scenario(context, platform_for(cfg.aircraft, default=SBXC), **scenario_overrides)
+    )
     best, _, _ = command_latent_plan(vae, context, cfg, problem, budget, rng, seeds_z)
     fitness, cost, feasible = float(best.fitness[0]), float(best.cost[0]), bool(best.feasible[0])
     if nlp_budget:

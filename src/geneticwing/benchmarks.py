@@ -1,8 +1,13 @@
-"""Benchmark soaring scenarios S1 to S3 of the GeneticWing protocol.
+"""Benchmark soaring scenarios S1 to S3 of the GeneticWing protocol, and the randomized single-thermal families.
 
-Each factory takes an ``instance`` seed that randomizes the start (position
-and heading) around a fixed wind field, so methods are compared on the same
-set of instances.
+Each factory takes an ``instance`` seed, so methods are compared on the same
+set of instances. S1 and S3 randomize the start (position and heading) in a
+fixed wind field; S2 also moves its thermals.
+
+The learned planners train on two families: :func:`s1_family` (Gaussian
+thermals) and :func:`weather_family` (Allen's profile, real-weather ranges).
+There the wind varies too, and each situation is summed up in a normalized
+context vector.
 
 The airframe is a :class:`Platform`: by default the SB-XC sailplane fitted
 with a small motor (15 N), the Albatross framing, where soaring is measured by
@@ -13,6 +18,7 @@ Advanced Plane as Gazebo flies it (:mod:`geneticwing.gzplant`).
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -22,6 +28,9 @@ from geneticwing.strip import StripWing, sbxc_wing
 from geneticwing.wind import RidgeLift, Thermal, UniformWind
 from geneticwing.wind.base import WindField
 from geneticwing.wind.thermal import EnvironmentSink, thermal_density
+
+if TYPE_CHECKING:  # torchsim needs PyTorch and imports this module
+    from geneticwing.torchsim import SimConfig
 
 MOTOR_THRUST = 15.0  # N, placeholder motor-glider conversion
 CRUISE_AIRSPEED = 9.0  # m/s, slightly above best L/D
@@ -40,17 +49,25 @@ class Platform:
     airspeed_max: float = 25.0  # m/s
     strip_wing: StripWing | None = None
 
-    def scenario_fields(self) -> dict:
-        return dict(aircraft=self.aircraft, thrust_max=self.thrust_max, airspeed=self.cruise_airspeed,
-                    airspeed_max=self.airspeed_max)
+    def scenario_fields(self) -> dict[str, Any]:
+        """The :class:`~geneticwing.soaring.SoaringScenario` fields the platform sets, as keyword arguments."""
+        return dict(
+            aircraft=self.aircraft,
+            thrust_max=self.thrust_max,
+            airspeed=self.cruise_airspeed,
+            airspeed_max=self.airspeed_max,
+        )
 
-    def sim_config(self, margins: bool = True, **kwargs):
+    def sim_config(self, margins: bool = True, **kwargs: Any) -> SimConfig:
         """The command simulator's :class:`~geneticwing.torchsim.SimConfig` for this platform; ``margins``: the
         teacher's (``with_margins``), as the command VAE is trained."""
         from geneticwing.torchsim import SimConfig
 
-        bounds = dict(cl_limit=0.75, bank_max_deg=38.0, load_max=2.1, thrust_max=0.8 * self.thrust_max) if margins \
+        bounds = (
+            dict(cl_limit=0.75, bank_max_deg=38.0, load_max=2.1, thrust_max=0.8 * self.thrust_max)
+            if margins
             else dict(thrust_max=self.thrust_max)
+        )
         return SimConfig(self.aircraft, initial_airspeed=self.cruise_airspeed, **{**bounds, **kwargs})
 
 
@@ -89,7 +106,7 @@ def platform_for(aircraft: Aircraft, default: Platform | None = None) -> Platfor
 
 
 def s1_single_thermal(instance: int = 0) -> SoaringScenario:
-    """S1: stay within 300 m of a known thermal for 60 s, drifting in a 2 m/s breeze."""
+    """S1: stay for 60 s within 300 m of where a known thermal starts; it drifts in a 2 m/s breeze."""
     rng = np.random.default_rng(instance)
     wind = UniformWind((2.0, 0.0, 0.0))
     thermal = Thermal(center=(0.0, 0.0), w_star=2.0, z_i=1000.0, drift=(2.0, 0.0))
@@ -218,7 +235,8 @@ _WEATHER_SCALE = np.array([200.0, 200.0, 150.0, 1.0, 5.0, 5.0, 600.0])
 WEATHER_CONTEXT_DIM = len(WEATHER_CONTEXT_NAMES)
 
 
-def _norm(dim: int):
+def _norm(dim: int) -> tuple[np.ndarray, np.ndarray]:
+    """Centre and scale of a heading-frame context of ``dim`` terms (6 or 7)."""
     return (_WEATHER_CENTER, _WEATHER_SCALE) if dim == WEATHER_CONTEXT_DIM else (_HEADING_CENTER, _HEADING_SCALE)
 
 
@@ -250,15 +268,24 @@ def weather_family(instance: int, platform: Platform = SBXC) -> tuple[SoaringSce
     return scenario, heading_frame_context(scenario, weather=True)
 
 
-def weather_air(center, w_star: float, z_i: float, wind) -> WindField:
-    """Uniform wind, one drifting thermal with Allen's profile and the sink of the air between thermals."""
-    return (UniformWind((wind[0], wind[1], 0.0))
-            + Thermal(center=tuple(center), w_star=w_star, z_i=z_i, drift=tuple(wind), profile="allen")
-            + EnvironmentSink(float(thermal_density(z_i)), w_star, z_i))
+def weather_air(center: tuple[float, float], w_star: float, z_i: float, wind: tuple[float, float]) -> WindField:
+    """Uniform wind, one thermal with Allen's profile drifting with it, and the sink of the air between thermals.
+
+    ``center`` (m, at t = 0) and ``wind`` (m/s) are (east, north), ``w_star`` is in m/s and ``z_i`` in m.
+    """
+    return (
+        UniformWind((wind[0], wind[1], 0.0))
+        + Thermal(center=tuple(center), w_star=w_star, z_i=z_i, drift=tuple(wind), profile="allen")
+        + EnvironmentSink(float(thermal_density(z_i)), w_star, z_i)
+    )
 
 
 def heading_frame_context(scenario: SoaringScenario, weather: bool = False) -> np.ndarray:
-    """Normalized heading-frame context of a single-thermal scenario (``weather``: the 7-term one, with z_i)."""
+    """Normalized heading-frame context of a single-thermal scenario (``weather``: the 7-term one, with z_i).
+
+    The terms are ``HEADING_CONTEXT_NAMES`` or ``WEATHER_CONTEXT_NAMES``. The scenario's wind must be a sum
+    holding a :class:`~geneticwing.wind.UniformWind` and a :class:`~geneticwing.wind.Thermal`.
+    """
     parts = scenario.wind.components
     thermal = next(p for p in parts if isinstance(p, Thermal))
     wind = next(p for p in parts if isinstance(p, UniformWind)).velocity
@@ -274,18 +301,18 @@ def heading_frame_context(scenario: SoaringScenario, weather: bool = False) -> n
 
 
 def heading_context_raw(context: np.ndarray) -> np.ndarray:
-    """Normalized heading-frame context -> physical units (m, m/s)."""
+    """Normalized heading-frame contexts ``(..., 6)`` or ``(..., 7)`` -> physical units (m, m/s)."""
     context = np.asarray(context)
     center, scale = _norm(context.shape[-1])
     return context * scale + center
 
 
-def canonical_scenario(context: np.ndarray, platform: Platform = SBXC, **overrides) -> SoaringScenario:
+def canonical_scenario(context: np.ndarray, platform: Platform = SBXC, **overrides: Any) -> SoaringScenario:
     """The single-thermal situation seen from the aircraft: start at the origin, nose along +x.
 
     Built from the normalized heading-frame context alone (S1 family, or the weather family for a 7-term
     context). Energy and constraints are invariant to this rotation, so scores match the original
-    scenario's.
+    scenario's. ``overrides`` replace fields of the scenario.
     """
     raw = heading_context_raw(context)
     ahead, left, z, w_star, wind_ahead, wind_left = raw[:6]
@@ -294,8 +321,9 @@ def canonical_scenario(context: np.ndarray, platform: Platform = SBXC, **overrid
         wind = weather_air((ahead, left), w_star, raw[6], (wind_ahead, wind_left))
         mission = replace(mission, drift=(wind_ahead, wind_left))  # as the weather family: follow the thermal
     else:
-        wind = UniformWind((wind_ahead, wind_left, 0.0)) + Thermal(center=(ahead, left), w_star=w_star,
-                                                                    drift=(wind_ahead, wind_left))
+        wind = UniformWind((wind_ahead, wind_left, 0.0)) + Thermal(
+            center=(ahead, left), w_star=w_star, drift=(wind_ahead, wind_left)
+        )
     scenario = SoaringScenario(
         name="single thermal (canonical frame)",
         wind=wind,
@@ -310,7 +338,7 @@ def canonical_scenario(context: np.ndarray, platform: Platform = SBXC, **overrid
 
 
 def to_canonical(points: np.ndarray, scenario: SoaringScenario) -> np.ndarray:
-    """World positions ``(..., 3)`` of a scenario -> its canonical frame."""
+    """World positions ``(..., 3)`` of a scenario -> its canonical frame (altitude unchanged)."""
     h = np.radians(scenario.heading_deg)
     ahead, left = np.array([np.sin(h), np.cos(h)]), np.array([-np.cos(h), np.sin(h)])
     rel = np.asarray(points)[..., :2] - np.asarray(scenario.start[:2])
@@ -321,7 +349,8 @@ def mirror(contexts: np.ndarray, genomes: np.ndarray) -> tuple[np.ndarray, np.nd
     """Left/right mirror image: lateral context terms and turn-rate genes change sign.
 
     Turn-rate genes are normalized symmetrically around zero, so their sign
-    flip is ``x -> 1 - x``; speed and path-angle genes are unchanged.
+    flip is ``x -> 1 - x``; speed and path-angle genes are unchanged. Contexts
+    are heading-frame ones, ``(P, 6)`` or ``(P, 7)``, genomes ``(P, dim)``; both are copied.
     """
     c, g = contexts.copy(), genomes.copy()
     c[:, [1, 5]] *= -1.0
@@ -330,6 +359,7 @@ def mirror(contexts: np.ndarray, genomes: np.ndarray) -> tuple[np.ndarray, np.nd
 
 
 def with_horizon(scenario: SoaringScenario, horizon: float, n_control: int) -> SoaringScenario:
+    """The scenario over another horizon (s), with the number of control points to go with it."""
     return replace(scenario, horizon=horizon, n_control=n_control)
 
 

@@ -1,10 +1,22 @@
-import numpy as np
-import pytest
+"""The 6-DOF airframe: trim, modes, energy conservation, autopilot, path tracking."""
+
 from dataclasses import replace
 
+import numpy as np
+import pytest
+
 from geneticwing.aircraft import SBXC_APPROX
-from geneticwing.sixdof import (DA, PHI, AutopilotGains, SixDofPlant, air_data, derivatives, linearize, rotation,
-                                sbxc_estimated, trim_glide)
+from geneticwing.sixdof import (
+    DA,
+    PHI,
+    SixDofPlant,
+    air_data,
+    derivatives,
+    linearize,
+    rotation,
+    sbxc_estimated,
+    trim_glide,
+)
 from geneticwing.wind.base import UniformWind
 
 AF = sbxc_estimated()
@@ -56,7 +68,10 @@ def test_rigid_body_conserves_energy_without_air():
     s = np.zeros(3)
     for _ in range(500):
         f = lambda y: derivatives(af, y, s, 0.0, np.zeros(3))[0]  # noqa: E731
-        k1 = f(x); k2 = f(x + h / 2 * k1); k3 = f(x + h / 2 * k2); k4 = f(x + h * k3)
+        k1 = f(x)
+        k2 = f(x + h / 2 * k1)
+        k3 = f(x + h / 2 * k2)
+        k4 = f(x + h * k3)
         x = x + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
     assert energy(x) == pytest.approx(e0, rel=1e-6)
 
@@ -83,12 +98,12 @@ def test_autopilot_holds_wings_level():
     assert np.degrees(abs(plant.x[PHI])) < 0.5 and np.degrees(abs(plant.x[DA])) < 0.5
 
 
+@pytest.mark.slow
 def test_tracker_flies_a_circling_plan_with_the_rigid_body():
     from geneticwing.benchmarks import weather_family
-    from geneticwing.closedloop import Plan, exact_belief, fly_closed_loop, LoopConfig
+    from geneticwing.closedloop import LoopConfig, Plan, _select, exact_belief, fly_closed_loop
     from geneticwing.policies import seed_theta, simulate_law
     from geneticwing.soaring import SoaringProblem
-    from geneticwing.closedloop import _select
 
     theta = np.full(10, 0.5)
     theta[[0, 1]] = 0.1, 0.4  # a tight orbit at a moderate speed
@@ -98,8 +113,14 @@ def test_tracker_flies_a_circling_plan_with_the_rigid_body():
         return Plan(_select(ev.state, 0), float(ev.cost[0]), bool(ev.feasible[0]))
 
     situation = replace(weather_family(600)[0], horizon=20.0)
-    flight = fly_closed_loop(situation, situation.wind, exact_belief(situation), planner,
-                             LoopConfig(duration=20.0, replan_every=None, sixdof=AF), np.random.default_rng(0))
+    flight = fly_closed_loop(
+        situation,
+        situation.wind,
+        exact_belief(situation),
+        planner,
+        LoopConfig(duration=20.0, replan_every=None, sixdof=AF),
+        np.random.default_rng(0),
+    )
     ref = flight.plans[0].reference
     s = flight.state
     planned = np.stack([np.interp(s.t[0], ref.t, ref.position[:, i]) for i in range(3)], axis=-1)

@@ -3,9 +3,10 @@
 The full record of the project, phase by phase, moved here from the top-level README (which keeps the summary).
 Numbers come from the runs described in each section; the raw outputs of the cluster runs stay on the cluster
 (`/global/scratch/users/$USER/geneticwing/`), and the small summaries that are committed are in
-[`figures/`](figures/). Costs: net onboard energy over the horizon (motor energy minus the specific energy stored),
-normalized by level cruise on the motor; `1` means cruising on the motor, `< 0` means net energy gained from the air.
-H1 to H6 are the hypotheses of the project's design document, which is not in the repository.
+[`figures/`](figures/). How to run each study again: [`REPRODUCING.md`](REPRODUCING.md). Costs: net onboard energy
+over the horizon (motor energy minus the specific energy stored), normalized by level cruise on the motor; `1` means
+cruising on the motor, `< 0` means net energy gained from the air. H1 to H6 are the hypotheses of the project's design
+document, which is not in the repository.
 
 ## Summary: the 20 km cross-country flights
 
@@ -522,7 +523,8 @@ bash slurm/submit_all.sh closedloop   # on the cluster, on the strip run (phase3
 First runs on two situations (small budgets) show replanning at least as good
 as the open loop in calm air for every method, and the inner wing's stall as
 the failure in turbulence or with a wrong belief. The belief is never updated
-yet: replanning absorbs tracking errors but keeps circling the wrong centre.
+here: replanning absorbs tracking errors but keeps circling the wrong centre. (The blind pilots of `geneticwing.blind`,
+added later for the cross-country flights, do estimate the thermal in flight.)
 
 ## Phase 5: cross-country
 
@@ -714,8 +716,13 @@ motor (median 0 kJ), 1 to 4 km/h slower than the motor. On the windy day,
 with a shallow layer and about 7 m/s of wind for an aircraft whose best-glide speed
 is 9 m/s, it climbs at 0.8 m/s, drifts a kilometre per climb and misses the
 time limit on almost half the tasks: a day for the motor. No stall; one
-constraint margin broken in 288 rule flights. The GA and the generator have not
-flown these days yet (they need the cluster: `bash slurm/weather_xc.sh`).
+constraint margin broken in 288 rule flights.
+
+The GA and the generator of phase 6, trained on the S1 family, have not flown these days
+(`bash slurm/weather_xc.sh`, on the cluster). The generator retrained on real-weather situations has, with the thermals
+known and without a map (blind): `bash slurm/weather_chain.sh`, one summary per day in
+[`figures/weather_chain/`](figures/weather_chain/) (`fast`: generator, `mc`: circling rule, prefix `b`: blind). With the
+thermals known its mean cost is above the circling rule's on the three days, at both settings.
 
 ![The forecast w* over Issoudun on 12 July 2025 with the thermals alive at mid-flight and one path, and w* and z_i through the three days](figures/weather_issoudun.png)
 
@@ -724,6 +731,9 @@ flown these days yet (they need the cluster: `bash slurm/weather_xc.sh`).
 the thermals born and fading as they drift, the three pilots, a barogram.
 
 ## Usage (all phases)
+
+The main commands. Inputs, outputs, costs, reference numbers and what cannot be rebuilt:
+[`REPRODUCING.md`](REPRODUCING.md).
 
 ```bash
 pip install -e ".[dev]"
@@ -746,17 +756,7 @@ instance) and splits into independent shards; the students train on GPU.
 student per training-set size (the scaling study). With the defaults, 15k
 training instances cost about 80 core-hours of CPU and five short GPU jobs.
 
-On a login node, once:
-
-```bash
-git clone https://github.com/clementdumeril/GeneticWing.git
-cd GeneticWing
-bash slurm/check_cluster.sh      # prints your accounts, partitions, QoS and GPU types
-nano slurm/config.sh           # set ACCOUNT, the CPU/GPU partitions and QoS, the Python module
-bash slurm/setup_env.sh        # venv in /global/scratch/users/$USER/geneticwing
-```
-
-Then:
+Set the cluster up once ([`REPRODUCING.md`](REPRODUCING.md#on-a-slurm-cluster)), then:
 
 ```bash
 bash slurm/submit_all.sh       # law -> shards -> merge -> students
@@ -766,7 +766,13 @@ bash slurm/submit_all.sh latent    # latent GA (position VAE)
 bash slurm/submit_all.sh physics   # latent GA with the physics decoder
 bash slurm/submit_all.sh strip     # strip wing: teacher re-solved, then the physics decoder (phase3_strip/)
 bash slurm/submit_all.sh sensitivity  # SB-XC polar +-20 %, on the strip comparison (dataset and VAE in phase3_strip/)
-PHASE3_NAME=phase3_strip_v2 bash slurm/submit_all.sh sensitivity  # the same on the earlier strip run
+PHASE3_NAME=phase3_strip_v2 bash slurm/submit_all.sh sensitivity  # the same on the reference strip run
+bash slurm/submit_all.sh closedloop  # phase 4; this and the next ones on the reference strip run (phase3_strip_v2/)
+bash slurm/submit_all.sh distill     # phase 6
+XC_OUT=crosscountry_fast bash slurm/submit_all.sh xc  # phase 5, with the generator; `dagger` reads this folder
+bash slurm/submit_all.sh dagger      # phase 6, the round in flight
+bash slurm/heldout_xc.sh             # the 64 held-out tasks
+bash slurm/weather_chain.sh          # the whole chain on real-weather situations
 ```
 
 Results land in `/global/scratch/users/$USER/geneticwing/phase3/students/n_<size>/`

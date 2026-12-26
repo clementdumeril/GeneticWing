@@ -1,30 +1,28 @@
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
-.pytest_cache/
 .venv/
 build/
 dist/
+.pytest_cache/
+.ruff_cache/
+
+# datasets, models and figures written by the scenarios
 results/
 
-# LaTeX build files of the slides
-docs/slides/*.aux
-docs/slides/*.log
-docs/slides/*.nav
-docs/slides/*.out
-docs/slides/*.snm
-docs/slides/*.toc
-docs/slides/*.fls
-docs/slides/*.fdb_latexmk
-docs/slides/*.vrb
-docs/report/*.aux
-docs/report/*.log
-docs/report/*.out
-docs/report/*.toc
-docs/report/*.lof
-docs/report/*.lot
-docs/report/*.fls
-docs/report/*.fdb_latexmk
+# LaTeX build files of the slides, report, poster and notes
+docs/**/*.aux
+docs/**/*.log
+docs/**/*.nav
+docs/**/*.out
+docs/**/*.snm
+docs/**/*.toc
+docs/**/*.lof
+docs/**/*.lot
+docs/**/*.fls
+docs/**/*.fdb_latexmk
+docs/**/*.vrb
 
 # local editor notes and secrets
 AGENTS.md

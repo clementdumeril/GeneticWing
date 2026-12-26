@@ -11,7 +11,7 @@ from the crest axis and ``z`` up from the ground, the complex potential
 
 so the windward face (``x < 0``) rises and the lee side sinks. This is the
 standard model of the orographic-soaring literature (e.g. Langelaan 2007).
-Points inside the ridge return zero.
+Points inside the ridge or below the ground return zero.
 """
 
 from __future__ import annotations
@@ -25,18 +25,21 @@ from geneticwing.wind.base import WindField
 
 @dataclass(frozen=True)
 class RidgeLift(WindField):
+    """Potential-flow wind across a half-cylinder ridge, the approaching wind included; ``z = 0`` is the ground."""
+
     crest: tuple[float, float]  # m, a point on the crest line (ground level)
     axis_heading_deg: float  # compass heading of the crest line
     radius: float = 50.0  # m
     wind_speed: float = 8.0  # m/s, positive blows towards the right of the crest heading
 
-    def _frame(self):
+    def _frame(self) -> tuple[np.ndarray, np.ndarray]:
+        """Horizontal unit vectors (east, north) along the crest and across it."""
         h = np.radians(self.axis_heading_deg)
         along = np.array([np.sin(h), np.cos(h)])
         across = np.array([along[1], -along[0]])  # right of the crest heading
         return along, across
 
-    def __call__(self, position, t=0.0):
+    def __call__(self, position: np.ndarray, t: np.ndarray | float = 0.0) -> np.ndarray:
         position = np.asarray(position, dtype=float)
         _, across = self._frame()
         rel = position[..., :2] - np.asarray(self.crest, dtype=float)

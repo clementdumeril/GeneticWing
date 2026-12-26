@@ -1,4 +1,4 @@
-"""Trajectory planners: local NLP baselines and, from phase 2, GeneticWing."""
+"""Local NLP planners (SciPy's SLSQP): the S0 glide (:mod:`.glide`) and the soaring genome (:mod:`.local`)."""
 
 from geneticwing.planning.glide import GlidePlan, GlideProblem, plan_glide
 

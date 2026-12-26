@@ -24,6 +24,8 @@ flat map turn it into C_L, bank and thrust; a load limiter caps C_L.
 Commands reach the airframe through the same attitude lag and bank-rate limit
 as the trajectory tracker, and flights are scored by
 :meth:`SoaringProblem.score`, the code that scores planned trajectories.
+The simulation is deterministic; only :func:`tune_law` draws random numbers,
+from the ``rng`` it is given.
 """
 
 from __future__ import annotations
@@ -66,8 +68,10 @@ def seed_theta(theta: np.ndarray, ccw: bool, overrides: dict[int, float]) -> np.
 
 @dataclass(frozen=True)
 class LawSettings:
-    attitude_time_constant: float = 0.3
-    bank_rate_max_deg: float = 60.0
+    """What the tuning leaves fixed: attitude loop, vertical gains and integration step."""
+
+    attitude_time_constant: float = 0.3  # s, lag on C_L and bank
+    bank_rate_max_deg: float = 60.0  # deg/s
     bank_max_deg: float = 40.0  # below the planners' 45 deg constraint
     k_energy: float = 0.5  # vertical speed (m/s) traded per m/s of airspeed error
     k_vertical: float = 1.0  # 1/s, vertical speed loop
@@ -90,10 +94,17 @@ def lift_anchors(problem: SoaringProblem) -> list[tuple[np.ndarray, np.ndarray]]
 
 
 def decode(theta: np.ndarray, problem: SoaringProblem) -> dict[str, np.ndarray]:
+    """Unit-box parameter sets ``(P, 10)`` -> physical parameters of the law, each ``(P,)``.
+
+    Radius and offsets ``dx, dy`` from the lift source in m, airspeeds in m/s
+    (multiples of the min-drag airspeed), altitudes in m (set relative to the start's),
+    ``k_orbit`` dimensionless (pull towards the circle), ``k_course`` in 1/s
+    (course rate per rad of course error).
+    """
     v_md = problem.scenario.aircraft.min_drag_airspeed
     th = np.clip(np.atleast_2d(theta), 0.0, 1.0)
 
-    def span(i, lo, hi):
+    def span(i: int, lo: float, hi: float) -> np.ndarray:
         return lo + th[:, i] * (hi - lo)
 
     return {
@@ -110,12 +121,18 @@ def decode(theta: np.ndarray, problem: SoaringProblem) -> dict[str, np.ndarray]:
     }
 
 
-def _wrap(angle):
+def _wrap(angle: np.ndarray) -> np.ndarray:
+    """Angle (rad) brought back to [-pi, pi)."""
     return (angle + np.pi) % (2.0 * np.pi) - np.pi
 
 
 def simulate_law(problem: SoaringProblem, theta: np.ndarray, settings: LawSettings = LawSettings()) -> Evaluation:
-    """Fly every parameter set in ``theta (P, 10)`` through the scenario and score the flights."""
+    """Fly every parameter set in ``theta (P, 10)`` through the scenario and score the flights.
+
+    The flights, sampled at ``problem.t``, are kept in the evaluation's ``state``.
+    One that hits the ground or passes three times the airspeed limit stops
+    there and scores as infeasible.
+    """
     sc, ac = problem.scenario, problem.scenario.aircraft
     prm = decode(theta, problem)
     n_agents = prm["radius"].size
@@ -159,7 +176,9 @@ def simulate_law(problem: SoaringProblem, theta: np.ndarray, settings: LawSettin
         distance = np.linalg.norm(rel, axis=-1)
         theta_pos = np.arctan2(rel[:, 1], rel[:, 0])
         lam = prm["direction"]
-        course_cmd = theta_pos + lam * (np.pi / 2 + np.arctan(prm["k_orbit"] * (distance - orbit_radius) / orbit_radius))
+        course_cmd = theta_pos + lam * (
+            np.pi / 2 + np.arctan(prm["k_orbit"] * (distance - orbit_radius) / orbit_radius)
+        )
         near = distance < 2.0 * orbit_radius
         feedforward = np.where(near, lam * ground_speed / orbit_radius, 0.0)
         rate_cmd = prm["k_course"] * _wrap(course_cmd - course) + feedforward
@@ -191,6 +210,7 @@ def simulate_law(problem: SoaringProblem, theta: np.ndarray, settings: LawSettin
         cl += alpha * (np.clip(c.cl, 0.0, cl_limit) - cl)
         bank += np.clip(alpha * (np.clip(c.bank, -bank_max, bank_max) - bank), -bank_rate, bank_rate)
         thrust = np.where(below, np.clip(c.thrust_required, 0.0, sc.thrust_max), 0.0)
+
         def accel(pos, vel, time, cl=cl, bank=bank, thrust=thrust):
             return aerodynamic_acceleration(ac, vel - sc.wind(pos, time), cl, bank, thrust)
 
@@ -218,7 +238,9 @@ def tune_law(
     """Zohdi-style offline tuning: one parameter set for all training instances.
 
     The objective averages the Deb fitness over instances, so a set that is
-    infeasible anywhere ranks below every set feasible everywhere.
+    infeasible anywhere ranks below every set feasible everywhere. ``budget``
+    counts parameter sets, each flown on every instance. Returns the best set
+    ``(10,)`` in the unit box and its objective.
     """
 
     def objective(theta: np.ndarray) -> np.ndarray:

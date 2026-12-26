@@ -1,6 +1,6 @@
 #!/bin/bash
 # One array task = one node solving SHARD_SIZE training instances with the shared law.
-# The extra task (index N_SHARDS) solves the test instances.
+# The extra task (index N_SHARDS) solves the test instances. Needs $DATA/theta.npy. Writes $DATA/shards/.
 #SBATCH --job-name=gw-teacher
 #SBATCH --nodes=1
 #SBATCH --output=%x-%A_%a.out

@@ -7,10 +7,13 @@ tailwind along the leg (the paper gives the wind direction, not the leg's).
 Three columns are compared: the paper's flight data, the plan in uniform wind,
 and closed-loop point-mass flights of that plan through Dryden turbulence
 (tracker + attitude lag, no engine). The simulated flights are the fair
-comparison with the paper, but remain a point-mass model. Airframe mass and wing area are placeholders
-(see ``geneticwing.aircraft``).
+comparison with the paper, but remain a point-mass model. Airframe mass and
+wing area are placeholders (see ``geneticwing.aircraft``).
 
-Run: ``python scenarios/s0_glide.py [--out results]``
+Reads no file. Writes ``s0_glide.png`` and ``s0_metrics.json`` in ``--out`` and
+prints the comparison; about 4 minutes.
+
+Run: ``python scenarios/s0_glide.py --out results``
 """
 
 from __future__ import annotations
@@ -155,9 +158,9 @@ def plot(plan, turbulent_state, path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--out", type=Path, default=Path("results"))
-    parser.add_argument("--trials", type=int, default=20)
-    parser.add_argument("--seeds", type=int, default=50)
+    parser.add_argument("--out", type=Path, default=Path("results"), help="output folder")
+    parser.add_argument("--trials", type=int, default=20, help="perturbed initial guesses re-solved")
+    parser.add_argument("--seeds", type=int, default=50, help="closed-loop flights, one Dryden seed each")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 

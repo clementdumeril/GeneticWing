@@ -2,7 +2,10 @@
 
 Left: w* at the hour of one task (from the archived ICON-D2 forecast, ``geneticwing.weather``), the thermals alive
 at mid-flight (dot area = strength) and the path of the circling-rule pilot (MacCready 0.5) on that task.
-Middle and right: w* and z_i at the site through the three days (z_i by the parcel method; GFS dotted).
+Right: w* and z_i at the site through the three days (z_i by the parcel method; GFS dotted).
+
+Reads ``data/weather/issoudun_<day>.npz`` for the three days; flies one task with the rule (no learned model).
+
 Run: ``python scenarios/weather_map.py --out docs/figures/weather_issoudun.png``
 """
 
@@ -26,9 +29,9 @@ BLUES = LinearSegmentedColormap.from_list("blues", ["#cde2fb", "#86b6ef", "#2a78
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--day", default="2025-07-12")
-    parser.add_argument("--task", type=int, default=0)
-    parser.add_argument("--out", type=Path, default=Path("docs/figures/weather_issoudun.png"))
+    parser.add_argument("--day", default="2025-07-12", help="day of the map: " + ", ".join(DAYS))
+    parser.add_argument("--task", type=int, default=0, help="task to fly")
+    parser.add_argument("--out", type=Path, default=Path("docs/figures/weather_issoudun.png"), help=".png")
     args = parser.parse_args()
     days = {d: ConvectiveDay.load(Path(f"data/weather/issoudun_{d}.npz")) for d in DAYS}
     day = days[args.day]
@@ -36,8 +39,17 @@ def main() -> None:
     flight = fly_xc(task, MacCreadyPilot(macready=0.5, wind_aware=True), autopilot=Autopilot(inner_wing_protection=0.9))
     t_mid = 0.5 * flight.duration
 
-    plt.rcParams.update({"font.size": 9, "axes.edgecolor": INK2, "axes.labelcolor": INK2, "xtick.color": INK2,
-                         "ytick.color": INK2, "axes.spines.top": False, "axes.spines.right": False})
+    plt.rcParams.update(
+        {
+            "font.size": 9,
+            "axes.edgecolor": INK2,
+            "axes.labelcolor": INK2,
+            "xtick.color": INK2,
+            "ytick.color": INK2,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+        }
+    )
     fig = plt.figure(figsize=(13, 4.8), facecolor="#fcfcfb")
     grid = fig.add_gridspec(2, 2, width_ratios=[1.35, 1], height_ratios=[1, 1], wspace=0.18, hspace=0.45)
 
@@ -54,8 +66,15 @@ def main() -> None:
     centres = np.array([th.center for _, th in alive]) + np.array(task.wind) * t_mid
     strength = np.array([task.thermal_at(i, t_mid).w_star for i, _ in alive])
     m = task.to_map(centres) * km
-    ax.scatter(m[:, 0], m[:, 1], s=1.5 * strength**2, color="#eb6834", alpha=0.8, linewidths=0,
-               label=f"thermals alive at mid-flight ({len(alive)})")
+    ax.scatter(
+        m[:, 0],
+        m[:, 1],
+        s=1.5 * strength**2,
+        color="#eb6834",
+        alpha=0.8,
+        linewidths=0,
+        label=f"thermals alive at mid-flight ({len(alive)})",
+    )
     path = task.to_map(flight.state.position[0, :, :2]) * km
     ax.plot(path[:, 0], path[:, 1], color=INK, lw=1.2, label=f"circling rule, {flight.speed_kmh:.1f} km/h")
     ends = task.to_map(np.array([[0.0, 0.0], list(task.goal)])) * km
@@ -68,8 +87,9 @@ def main() -> None:
     ax.set_ylabel("km north")
     ax.set_xlim(day.x[0] * km, day.x[-1] * km)
     ax.set_ylim(day.y[0] * km, day.y[-1] * km)
-    ax.set_title(f"{args.day} at {int(hour):02d}:{int(60 * (hour % 1)):02d}: one 20 km task", loc="left", color=INK,
-                 fontsize=9.5)
+    ax.set_title(
+        f"{args.day} at {int(hour):02d}:{int(60 * (hour % 1)):02d}: one 20 km task", loc="left", color=INK, fontsize=9.5
+    )
     ax.legend(loc="lower left", frameon=True, facecolor="#fcfcfb", edgecolor=GRID, fontsize=8)
 
     for row, (field, label) in enumerate((("w_star", "w* (m/s)"), ("z_i", "z_i (m above ground)"))):
@@ -84,15 +104,18 @@ def main() -> None:
         a.grid(axis="y", color=GRID, lw=0.8)
         a.set_xlim(8, 19)
         if row == 0:
-            a.set_title("At the site through the day (z_i: parcel method; GFS dotted)", loc="left", color=INK,
-                        fontsize=9.5)
+            a.set_title(
+                "At the site through the day (z_i: parcel method; GFS dotted)", loc="left", color=INK, fontsize=9.5
+            )
             a.legend(loc="lower center", frameon=False, fontsize=8, ncol=3)
         else:
             a.set_xlabel("local time (h)")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.out, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
-    print(f"{args.out}: task {args.task} at {task.start_hour:.2f} h, rule {flight.speed_kmh:.1f} km/h, "
-          f"arrived {flight.arrived}, {len(flight.climbs)} climbs")
+    print(
+        f"{args.out}: task {args.task} at {task.start_hour:.2f} h, rule {flight.speed_kmh:.1f} km/h, "
+        f"arrived {flight.arrived}, {len(flight.climbs)} climbs"
+    )
 
 
 if __name__ == "__main__":

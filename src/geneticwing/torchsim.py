@@ -26,9 +26,15 @@ import numpy as np
 import torch
 
 from geneticwing.aircraft import Aircraft
-from geneticwing.benchmarks import (CRUISE_AIRSPEED, MOTOR_THRUST, WEATHER_CONTEXT_DIM, canonical_scenario,
-                                    heading_context_raw)
+from geneticwing.benchmarks import (
+    CRUISE_AIRSPEED,
+    MOTOR_THRUST,
+    WEATHER_CONTEXT_DIM,
+    canonical_scenario,
+    heading_context_raw,
+)
 from geneticwing.simulation import aerodynamic_acceleration, rk4_step
+from geneticwing.wind.base import WindField
 from geneticwing.wind.thermal import _GAUSSIAN_DISK_MEAN, ALLEN_K, ALLEN_R1R2
 
 N_COMMANDS = 3  # lift coefficient, bank, thrust
@@ -36,17 +42,24 @@ N_COMMANDS = 3  # lift coefficient, bank, thrust
 
 @dataclass(frozen=True)
 class SimConfig:
+    """Flight length, command knots and command limits of the simulator.
+
+    The defaults are the SB-XC's motor and cruise airspeed and the scenarios'
+    nominal limits; :meth:`geneticwing.benchmarks.Platform.sim_config` builds
+    the one of another aircraft or with the teacher's margins.
+    """
+
     aircraft: Aircraft
-    horizon: float = 60.0
-    dt: float = 0.2
+    horizon: float = 60.0  # s
+    dt: float = 0.2  # s, integration step
     knots: int = 31  # command knots over the horizon (every 2 s)
-    initial_airspeed: float = CRUISE_AIRSPEED
-    thrust_max: float = MOTOR_THRUST
+    initial_airspeed: float = CRUISE_AIRSPEED  # m/s, level along +x
+    thrust_max: float = MOTOR_THRUST  # N
     cl_limit: float = 0.9  # fraction of cl_max, as the scenario's constraint
     bank_max_deg: float = 45.0
     load_max: float = 2.5
     safety: float = 0.99  # commands stay just inside the constraints
-    z_i: float = 1000.0  # convective layer depth of the family's thermals
+    z_i: float = 1000.0  # m, convective layer depth of the S1 family's thermals (a weather context has its own)
 
     @property
     def n_steps(self) -> int:
@@ -54,6 +67,7 @@ class SimConfig:
 
     @property
     def times(self) -> np.ndarray:
+        """Sample times ``(n_steps + 1,)``, s."""
         return np.arange(self.n_steps + 1) * self.dt
 
 
@@ -66,7 +80,10 @@ def commands_from_raw(raw: torch.Tensor, cfg: SimConfig) -> torch.Tensor:
     return torch.stack([cl, bank, thrust], dim=-1)
 
 
-def _thermal_updraft(p, t, center, drift, w_star, z_i):
+def _thermal_updraft(
+    p: torch.Tensor, t: float, center: torch.Tensor, drift: torch.Tensor, w_star: torch.Tensor, z_i: float
+) -> torch.Tensor:
+    """Torch twin of the Gaussian :class:`~geneticwing.wind.thermal.Thermal`, for a batch of thermals ``(B,)``."""
     z = p[..., 2]
     ratio = torch.clamp(z / z_i, min=1e-6)
     cbrt = ratio ** (1.0 / 3.0)
@@ -78,7 +95,9 @@ def _thermal_updraft(p, t, center, drift, w_star, z_i):
     return torch.where((z > 0.0) & (z < z_i), w, torch.zeros_like(w))
 
 
-def _allen_updraft(p, t, center, drift, w_star, z_i):
+def _allen_updraft(
+    p: torch.Tensor, t: float, center: torch.Tensor, drift: torch.Tensor, w_star: torch.Tensor, z_i: torch.Tensor
+) -> torch.Tensor:
     """Torch twin of :func:`geneticwing.wind.thermal.allen_updraft` plus the environment's sink
     (:class:`~geneticwing.wind.thermal.EnvironmentSink`), for a batch of thermals ``(B,)``."""
     z = p[..., 2]
@@ -90,7 +109,9 @@ def _allen_updraft(p, t, center, drift, w_star, z_i):
     r1 = r1r2 * r2
     w_peak = 3.0 * w_bar * (r2**3 - r2**2 * r1) / (r2**3 - r1**3)
     table = torch.as_tensor(ALLEN_R1R2, dtype=p.dtype, device=p.device)
-    k = torch.as_tensor(ALLEN_K, dtype=p.dtype, device=p.device)[torch.argmin(torch.abs(r1r2[..., None] - table), dim=-1)]
+    k = torch.as_tensor(ALLEN_K, dtype=p.dtype, device=p.device)[
+        torch.argmin(torch.abs(r1r2[..., None] - table), dim=-1)
+    ]
     c = center + drift * t
     r = torch.sqrt(torch.sum((p[..., :2] - c) ** 2, dim=-1) + 1e-9)
     rr = r / r2
@@ -106,9 +127,14 @@ def _allen_updraft(p, t, center, drift, w_star, z_i):
 
 
 class CanonicalWorld:
-    """Wind of a batch of single-thermal situations in their canonical frames (S1 or weather family)."""
+    """Wind of a batch of single-thermal situations in their canonical frames (S1 or weather family).
 
-    def __init__(self, contexts: np.ndarray, cfg: SimConfig, device="cpu"):
+    ``contexts`` are normalized heading-frame contexts ``(B, 6)`` or ``(B, 7)``;
+    the length tells the family. Called with positions ``(B, 3)`` (m) and a time
+    (s), returns the air velocity ``(B, 3)`` (m/s).
+    """
+
+    def __init__(self, contexts: np.ndarray, cfg: SimConfig, device: str | torch.device = "cpu"):
         contexts = np.atleast_2d(contexts)
         raw = heading_context_raw(contexts)
         f = lambda a: torch.as_tensor(a, dtype=torch.float32, device=device)  # noqa: E731
@@ -130,7 +156,14 @@ class CanonicalWorld:
         return w
 
 
-def aero_acceleration(v_air, cl, bank, thrust, ac: Aircraft) -> torch.Tensor:
+def aero_acceleration(
+    v_air: torch.Tensor, cl: torch.Tensor, bank: torch.Tensor, thrust: torch.Tensor, ac: Aircraft
+) -> torch.Tensor:
+    """Torch twin of :func:`geneticwing.simulation.aerodynamic_acceleration`, gravity included.
+
+    Air-relative velocity ``(B, 3)`` (m/s), C_L, bank (rad) and thrust (N)
+    ``(B,)`` -> inertial acceleration ``(B, 3)`` (m/s^2).
+    """
     up = torch.zeros_like(v_air)
     up[..., 2] = 1.0
     speed = torch.clamp(torch.linalg.norm(v_air, dim=-1, keepdim=True), min=1e-3)
@@ -152,12 +185,15 @@ def _knot_weights(t: float, cfg: SimConfig) -> tuple[int, float]:
     return j, (t - j * spacing) / spacing
 
 
-def simulate(commands: torch.Tensor, contexts: np.ndarray, cfg: SimConfig):
+def simulate(
+    commands: torch.Tensor, contexts: np.ndarray, cfg: SimConfig
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fly bounded commands ``(B, knots, 3)`` in each situation's canonical frame (differentiable).
 
     Returns ``(t, p, v, a)``: times ``(N,)`` and tensors ``(B, N, 3)`` sampled at
     every step, with ``a`` the acceleration at each sample (the flat map of
-    ``(p, v, a)`` then reproduces the commands exactly).
+    ``(p, v, a)`` then reproduces the commands exactly). Commands are C_L, bank
+    (rad) and thrust (N), interpolated linearly between knots.
     """
     ac, device = cfg.aircraft, commands.device
     world = CanonicalWorld(contexts, cfg, device)
@@ -169,7 +205,7 @@ def simulate(commands: torch.Tensor, contexts: np.ndarray, cfg: SimConfig):
     v = v + world(p, 0.0)
     n_max_cl = cfg.safety * cfg.load_max * ac.weight
 
-    def accel(pos, vel, time):
+    def accel(pos: torch.Tensor, vel: torch.Tensor, time: float) -> torch.Tensor:
         j, w = _knot_weights(time, cfg)
         cmd = (1.0 - w) * commands[:, j] + w * commands[:, j + 1]
         v_air = vel - world(pos, time)
@@ -188,7 +224,7 @@ def simulate(commands: torch.Tensor, contexts: np.ndarray, cfg: SimConfig):
     return t, torch.stack(ps, dim=1), torch.stack(vs, dim=1), torch.stack(accs, dim=1)
 
 
-def canonical_wind(context: np.ndarray, z_i: float = 1000.0):
+def canonical_wind(context: np.ndarray, z_i: float = 1000.0) -> WindField:
     """The canonical situation's air, its thermal ``z_i`` deep (the family's 1000 m unless the planner is told)."""
     from dataclasses import replace
 
@@ -204,8 +240,13 @@ def canonical_wind(context: np.ndarray, z_i: float = 1000.0):
     return out
 
 
-def simulate_flights(commands: np.ndarray, context: np.ndarray, cfg: SimConfig):
-    """NumPy twin of :func:`simulate` for one situation and many command sequences ``(B, knots, 3)``."""
+def simulate_flights(
+    commands: np.ndarray, context: np.ndarray, cfg: SimConfig
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """NumPy twin of :func:`simulate` for one situation and many command sequences ``(B, knots, 3)``.
+
+    Returns the same ``(t, p, v, a)``, in double precision.
+    """
     ac = cfg.aircraft
     wind = canonical_wind(context, cfg.z_i)
     commands = np.asarray(commands, dtype=float)
@@ -217,7 +258,7 @@ def simulate_flights(commands: np.ndarray, context: np.ndarray, cfg: SimConfig):
     v = v + wind(p, 0.0)
     n_max_cl = cfg.safety * cfg.load_max * ac.weight
 
-    def accel(pos, vel, time):
+    def accel(pos: np.ndarray, vel: np.ndarray, time: float) -> np.ndarray:
         j, w = _knot_weights(time, cfg)
         cmd = (1.0 - w) * commands[:, j] + w * commands[:, j + 1]
         v_air = vel - wind(pos, time)

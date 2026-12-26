@@ -1,13 +1,23 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
+type: software
 title: "GeneticWing: soaring trajectory planning for a fixed-wing UAV with genetic search in a learned latent space"
+version: 0.1.0
+abstract: >-
+  GeneticWing plans the thermal climbs of a simulated sailplane flying cross-country. An offline teacher (a circling
+  law tuned by a genetic algorithm, then refined by nonlinear programming) solves single-thermal climbs. A variational
+  autoencoder learns the teacher's commands, and its decoder flies them through a point-mass simulator. A genetic
+  algorithm searches the latent space of that autoencoder, and a flow-matching generator is distilled from the search
+  for fast planning in flight. The repository holds the planners, the wind and aircraft models, the simulators, the
+  studies and their results. Simulation only, no flight test.
 authors:
   - family-names: Dumeril
     given-names: Clément
     affiliation: "University of California, Berkeley"
+    website: "https://clement.dumeril.net"
 license: MIT
 repository-code: "https://github.com/clementdumeril/GeneticWing"
-url: "https://clement.dumeril.net"
+url: "https://clementdumeril.github.io/GeneticWing/"
 keywords:
   - fixed-wing UAV
   - soaring
@@ -15,3 +25,213 @@ keywords:
   - genetic algorithm
   - flow matching
   - differential flatness
+references:
+  - type: conference-paper
+    title: "Trajectory planning and control for differentially flat fixed-wing aerial systems"
+    authors:
+      - family-names: Morando
+        given-names: "Luca"
+      - family-names: Salunkhe
+        given-names: "Sanket A."
+      - family-names: Bobbili
+        given-names: "Nishanth"
+      - family-names: Mao
+        given-names: "Jeffrey"
+      - family-names: Masci
+        given-names: "Luca"
+      - family-names: Nguyen
+        given-names: "Hung"
+      - family-names: de Souza
+        given-names: "Cristino"
+      - family-names: Loianno
+        given-names: "Giuseppe"
+    year: 2025
+    collection-title: "ICRA"
+    url: "https://arxiv.org/abs/2502.00581"
+    identifiers:
+      - type: other
+        value: "arXiv:2502.00581"
+    notes: "Flatness-based fixed-wing planning."
+  - type: article
+    title: "Wind-aware optimal trajectory planning for efficient gliding of fixed-wing aerial systems"
+    authors:
+      - family-names: Morando
+        given-names: "Luca"
+      - family-names: Bobbili
+        given-names: "Nishanth"
+      - family-names: Loianno
+        given-names: "Giuseppe"
+    year: 2026
+    url: "https://arxiv.org/abs/2605.15619"
+    identifiers:
+      - type: other
+        value: "arXiv:2605.15619"
+    notes: "Drag polar, energy and netto definitions; glide replayed in scenario S0."
+  - type: conference-paper
+    title: "Updraft model for development of autonomous soaring uninhabited air vehicles"
+    authors:
+      - family-names: Allen
+        given-names: "M. J."
+    year: 2006
+    collection-title: "AIAA Aerospace Sciences Meeting"
+    identifiers:
+      - type: other
+        value: "AIAA 2006-1510"
+      - type: other
+        value: "NASA/TM-2006-214382"
+    notes: "Thermal model."
+  - type: book
+    title: "Small Unmanned Aircraft"
+    authors:
+      - family-names: Beard
+        given-names: "R."
+      - family-names: McLain
+        given-names: "T."
+    year: 2012
+    notes: "Rigid-body equations, path following and course law."
+  - type: standard
+    title: "Flying qualities of piloted airplanes"
+    authors:
+      - name: "U.S. Department of Defense"
+    year: 1980
+    number: "MIL-F-8785C"
+    notes: "Low-altitude Dryden turbulence."
+  - type: article
+    title: "Optimum airspeed selector"
+    authors:
+      - family-names: MacCready
+        given-names: "P. B."
+    year: 1958
+    journal: "Soaring"
+    notes: "Speed-to-fly and thermal choice of the cross-country pilots."
+  - type: article
+    title: "Simulated binary crossover for continuous search space"
+    authors:
+      - family-names: Deb
+        given-names: "K."
+      - family-names: Agrawal
+        given-names: "R. B."
+    year: 1995
+    journal: "Complex Systems"
+    volume: 9
+    issue: "2"
+    notes: "Crossover of the real-coded genetic algorithm."
+  - type: article
+    title: "An efficient constraint handling method for genetic algorithms"
+    authors:
+      - family-names: Deb
+        given-names: "K."
+    year: 2000
+    journal: "Computer Methods in Applied Mechanics and Engineering"
+    volume: 186
+    notes: "Feasibility rules used to rank trajectories."
+  - type: article
+    title: "Completely derandomized self-adaptation in evolution strategies"
+    authors:
+      - family-names: Hansen
+        given-names: "N."
+      - family-names: Ostermeier
+        given-names: "A."
+    year: 2001
+    journal: "Evolutionary Computation"
+    volume: 9
+    issue: "2"
+    notes: "CMA-ES."
+  - type: report
+    title: "A software package for sequential quadratic programming"
+    authors:
+      - family-names: Kraft
+        given-names: "D."
+    year: 1988
+    number: "DFVLR-FB 88-28"
+    notes: "SLSQP."
+  - type: conference-paper
+    title: "Systematic control design by optimizing a vector performance index"
+    authors:
+      - family-names: Kreisselmeier
+        given-names: "G."
+      - family-names: Steinhauser
+        given-names: "R."
+    year: 1979
+    collection-title: "IFAC Symposium on Computer-Aided Design of Control Systems"
+    notes: "Aggregation of the constraints over time."
+  - type: conference-paper
+    title: "Auto-encoding variational Bayes"
+    authors:
+      - family-names: Kingma
+        given-names: "D. P."
+      - family-names: Welling
+        given-names: "M."
+    year: 2014
+    collection-title: "ICLR"
+    notes: "Variational autoencoder."
+  - type: conference-paper
+    title: "Evolving Mario levels in the latent space of a deep convolutional generative adversarial network"
+    authors:
+      - family-names: Volz
+        given-names: "V."
+      - family-names: Schrum
+        given-names: "J."
+      - family-names: Liu
+        given-names: "J."
+      - family-names: Lucas
+        given-names: "S. M."
+      - family-names: Smith
+        given-names: "A."
+      - family-names: Risi
+        given-names: "S."
+    year: 2018
+    collection-title: "GECCO"
+    notes: "Latent variable evolution."
+  - type: conference-paper
+    title: "Discovering representations for black-box optimization"
+    authors:
+      - family-names: Gaier
+        given-names: "A."
+      - family-names: Asteroth
+        given-names: "A."
+      - family-names: Mouret
+        given-names: "J.-B."
+    year: 2020
+    collection-title: "GECCO"
+    notes: "Data-driven encodings."
+  - type: conference-paper
+    title: "Flow matching for generative modeling"
+    authors:
+      - family-names: Lipman
+        given-names: "Y."
+      - family-names: Chen
+        given-names: "R. T. Q."
+      - family-names: Ben-Hamu
+        given-names: "H."
+      - family-names: Nickel
+        given-names: "M."
+      - family-names: Le
+        given-names: "M."
+    year: 2023
+    collection-title: "ICLR"
+    notes: "Training of the generator."
+  - type: conference-paper
+    title: "Flow straight and fast: learning to generate and transfer data with rectified flow"
+    authors:
+      - family-names: Liu
+        given-names: "X."
+      - family-names: Gong
+        given-names: "C."
+      - family-names: Liu
+        given-names: "Q."
+    year: 2023
+    collection-title: "ICLR"
+    notes: "Straight paths of the generator."
+  - type: conference-paper
+    title: "A reduction of imitation learning and structured prediction to no-regret online learning"
+    authors:
+      - family-names: Ross
+        given-names: "S."
+      - family-names: Gordon
+        given-names: "G. J."
+      - family-names: Bagnell
+        given-names: "J. A."
+    year: 2011
+    collection-title: "AISTATS"
+    notes: "DAgger, which inspired the retraining on states met in flight."

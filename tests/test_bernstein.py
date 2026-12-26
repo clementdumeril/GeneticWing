@@ -1,3 +1,5 @@
+"""Bernstein polynomials: derivatives, batches, piecewise curves."""
+
 import numpy as np
 import pytest
 

@@ -18,6 +18,10 @@ VAE is fine-tuned on the improved labels and re-evaluated on the test set.
 
 Gap = method cost - teacher cost on the same test situation (> 0 is worse).
 
+Reads the dataset of ``phase3_dataset.py`` (point-mass wing, S1 family). Writes
+``latent_summary.txt``, ``latent_summary.json`` and the last VAE,
+``vae_d<latent size>.pt``, in ``--out``.
+
 Run: ``python scenarios/phase3_latent.py --data results/phase3/dataset.npz``
 """
 
@@ -50,7 +54,9 @@ def _init_worker(state, cfg):
     os.environ["OMP_NUM_THREADS"] = "1"
     torch.set_num_threads(1)
     c = state["config"]
-    _VAE = ConditionalVAE(c["dim"], cfg["context_dim"], c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu")
+    _VAE = ConditionalVAE(
+        c["dim"], cfg["context_dim"], c["latent_dim"], cfg["width"], cfg["depth"], c["beta"], device="cpu"
+    )
     _VAE.load(state)
     _CFG = cfg
 
@@ -85,7 +91,9 @@ def evaluate_instance(job):
     out["Latent GA"] = _row(found.fitness, time.perf_counter() - t0)
     t1 = time.perf_counter()
     polished, _ = solve_local(pb, found.genome, _CFG["nlp_budget"])
-    out["Latent GA + NLP"] = _row(min(found.fitness, polished.f), time.perf_counter() - t1 + out["Latent GA"]["ms"] / 1e3)
+    out["Latent GA + NLP"] = _row(
+        min(found.fitness, polished.f), time.perf_counter() - t1 + out["Latent GA"]["ms"] / 1e3
+    )
     return instance, out
 
 
@@ -94,7 +102,9 @@ def direct_ga_instance(job):
     instance, search_budget, nlp_budget = job
     pb, _ = _problem(instance)
     t0 = time.perf_counter()
-    ga = RealGA(population=50).minimize(pb.fitness, pb.dim, search_budget, np.random.default_rng(instance), pb.straight_genome()[None])
+    ga = RealGA(population=50).minimize(
+        pb.fitness, pb.dim, search_budget, np.random.default_rng(instance), pb.straight_genome()[None]
+    )
     polished, _ = solve_local(pb, ga.x, nlp_budget)
     return instance, _row(min(ga.f, polished.f), time.perf_counter() - t0)
 
@@ -104,7 +114,9 @@ def improve_instance(job):
     row, instance, genome, cost = job
     pb, ctx = _problem(instance)
     seed = _VAE.encode(genome, ctx)
-    found = latent_search(_VAE, pb, ctx, _CFG["search_budget"], np.random.default_rng(row), seed, nlp_budget=_CFG["nlp_budget"])
+    found = latent_search(
+        _VAE, pb, ctx, _CFG["search_budget"], np.random.default_rng(row), seed, nlp_budget=_CFG["nlp_budget"]
+    )
     if found.fitness < INFEASIBLE_OFFSET:
         new_cost = float(pb.evaluate(found.genome[None]).cost[0])
         if new_cost < cost:
@@ -144,23 +156,25 @@ def run_pool(fn, jobs, state, cfg, workers):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--data", type=Path, default=Path("results/phase3/dataset.npz"))
-    parser.add_argument("--out", type=Path, default=Path("results/phase3_latent"))
-    parser.add_argument("--latent-dims", type=int, nargs="+", default=[8, 16, 32])
-    parser.add_argument("--beta", type=float, default=0.1)
-    parser.add_argument("--width", type=int, default=512)
-    parser.add_argument("--depth", type=int, default=3)
-    parser.add_argument("--steps", type=int, default=20_000)
-    parser.add_argument("--finetune-steps", type=int, default=5_000)
+    parser.add_argument(
+        "--data", type=Path, default=Path("results/phase3/dataset.npz"), help="dataset of phase3_dataset.py"
+    )
+    parser.add_argument("--out", type=Path, default=Path("results/phase3_latent"), help="output folder")
+    parser.add_argument("--latent-dims", type=int, nargs="+", default=[8, 16, 32], help="one VAE per latent size")
+    parser.add_argument("--beta", type=float, default=0.1, help="weight of the VAE's KL term")
+    parser.add_argument("--width", type=int, default=512, help="hidden width of the VAE")
+    parser.add_argument("--depth", type=int, default=3, help="hidden layers of the VAE")
+    parser.add_argument("--steps", type=int, default=20_000, help="training steps per VAE")
+    parser.add_argument("--finetune-steps", type=int, default=5_000, help="training steps after each round")
     parser.add_argument("--max-train", type=int, help="training instances to use (default: all)")
-    parser.add_argument("--max-test", type=int)
-    parser.add_argument("--search-budget", type=int, default=3_000)
-    parser.add_argument("--nlp-budget", type=int, default=2_000)
-    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--max-test", type=int, help="number of test situations to run (default: all)")
+    parser.add_argument("--search-budget", type=int, default=3_000, help="simulated flights per GA search")
+    parser.add_argument("--nlp-budget", type=int, default=2_000, help="evaluations per SLSQP run")
+    parser.add_argument("--rounds", type=int, default=2, help="rounds of the improvement loop")
     parser.add_argument("--loop-solutions", type=int, default=2_000, help="training solutions revisited per round")
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
+    parser.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)")
     parser.add_argument("--threads", type=int, default=8, help="torch threads while training")
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device", default="cpu", help="torch device of the training")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(args.threads)
@@ -180,15 +194,23 @@ def main() -> None:
     test = [i for i in test if np.isfinite(teacher[i])][: args.max_test]
     test_split = d["rec_split"] == "test"
     test_jobs = [(i, d["rec_genome"][test_split & (d["rec_instance"] == i)]) for i in test]
-    print(f"{len(labels)} training solutions, {len(test)} test situations, teacher test cost "
-          f"{np.mean([teacher[i] for i in test]):.2f}", flush=True)
+    print(
+        f"{len(labels)} training solutions, {len(test)} test situations, teacher test cost "
+        f"{np.mean([teacher[i] for i in test]):.2f}",
+        flush=True,
+    )
 
     def augmented():
         mc, mg = mirror(label_context, labels)
         return np.vstack([labels, mg]), np.vstack([label_context, mc])
 
-    cfg = {"context_dim": label_context.shape[1], "width": args.width, "depth": args.depth,
-           "search_budget": args.search_budget, "nlp_budget": args.nlp_budget}
+    cfg = {
+        "context_dim": label_context.shape[1],
+        "width": args.width,
+        "depth": args.depth,
+        "search_budget": args.search_budget,
+        "nlp_budget": args.nlp_budget,
+    }
     rows, report = {}, {"args": {k: str(v) for k, v in vars(args).items()}, "stage1": {}, "stage2": []}
 
     # Baseline: the GA directly on the genes, same budget.
@@ -199,10 +221,16 @@ def main() -> None:
     # Stage 1: latent sizes.
     vaes = {}
     for latent_dim in args.latent_dims:
-        vae = ConditionalVAE(labels.shape[1], cfg["context_dim"], latent_dim, args.width, args.depth, args.beta, device=args.device)
+        vae = ConditionalVAE(
+            labels.shape[1], cfg["context_dim"], latent_dim, args.width, args.depth, args.beta, device=args.device
+        )
         g, c = augmented()
         log = vae.fit(g, c, steps=args.steps)
-        print(f"[{time.perf_counter() - start:6.0f}s] VAE d={latent_dim}: {log.seconds:.0f}s, loss {np.mean(log.losses[-200:]):.2f}", flush=True)
+        print(
+            f"[{time.perf_counter() - start:6.0f}s] VAE d={latent_dim}: {log.seconds:.0f}s, "
+            f"loss {np.mean(log.losses[-200:]):.2f}",
+            flush=True,
+        )
         results = dict(run_pool(evaluate_instance, test_jobs, _cpu_state(vae), cfg, args.workers))
         stage = summarize(results, teacher, f"d={latent_dim}, round 0")
         rows.update(stage)
@@ -229,17 +257,35 @@ def main() -> None:
         results = dict(run_pool(evaluate_instance, test_jobs, _cpu_state(vae), cfg, args.workers))
         stage = summarize(results, teacher, f"d={best_dim}, round {r}")
         rows.update(stage)
-        report["stage2"].append({"round": r, "revisited": len(picked), "improved": improved,
-                                 "label_cost_before": before, "label_cost_after": after, "test": stage})
-        print(f"[{time.perf_counter() - start:6.0f}s] round {r}: improved {improved}/{len(picked)} teacher labels, "
-              f"their mean cost {before:.2f} -> {after:.2f}", flush=True)
+        report["stage2"].append(
+            {
+                "round": r,
+                "revisited": len(picked),
+                "improved": improved,
+                "label_cost_before": before,
+                "label_cost_after": after,
+                "test": stage,
+            }
+        )
+        print(
+            f"[{time.perf_counter() - start:6.0f}s] round {r}: improved {improved}/{len(picked)} teacher labels, "
+            f"their mean cost {before:.2f} -> {after:.2f}",
+            flush=True,
+        )
         print(format_rows(stage), flush=True)
 
     text = format_rows(rows)
-    loop_lines = [f"round {s['round']}: improved {s['improved']}/{s['revisited']} labels, mean cost "
-                  f"{s['label_cost_before']:.2f} -> {s['label_cost_after']:.2f}" for s in report["stage2"]]
-    summary = (f"{len(test)} test situations, teacher mean cost {np.mean([teacher[i] for i in test]):.2f}\n\n"
-               + text + "\n\nImprovement loop (d=%d):\n" % best_dim + "\n".join(loop_lines))
+    loop_lines = [
+        f"round {s['round']}: improved {s['improved']}/{s['revisited']} labels, mean cost "
+        f"{s['label_cost_before']:.2f} -> {s['label_cost_after']:.2f}"
+        for s in report["stage2"]
+    ]
+    summary = (
+        f"{len(test)} test situations, teacher mean cost {np.mean([teacher[i] for i in test]):.2f}\n\n"
+        + text
+        + f"\n\nImprovement loop (d={best_dim}):\n"
+        + "\n".join(loop_lines)
+    )
     print("\n" + summary)
     (args.out / "latent_summary.txt").write_text(summary)
     (args.out / "latent_summary.json").write_text(json.dumps(report, indent=1))

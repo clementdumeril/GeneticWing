@@ -1,21 +1,22 @@
 #!/bin/bash
-# Submit the whole phase 3 pipeline on a Slurm cluster, chained by dependencies:
-#   law (1 node) -> teacher shards (N_SHARDS + 1 nodes) -> merge -> students (1 GPU per size)
-# From the repository root on a login node:
-#   bash slurm/submit_all.sh            # everything
-#   bash slurm/submit_all.sh train      # only the students (dataset already merged)
-#   bash slurm/submit_all.sh latent     # only the latent GA (dataset already merged)
-#   bash slurm/submit_all.sh physics    # only the latent GA with the physics decoder
-#   bash slurm/submit_all.sh strip      # strip-theory wing: law -> shards -> merge -> physics,
-#                                       # in $WORK/phase3_strip (or $PHASE3_NAME)
-#   bash slurm/submit_all.sh sensitivity  # SB-XC polar +-20 % on the strip comparison
+# Submit the phase 3 pipeline on a Slurm cluster, chained by dependencies, or one later study:
+#   law (1 core) -> teacher shards (N_SHARDS + 1 nodes) -> merge -> students (1 GPU per size)
+# From the repository root on a login node, once slurm/config.sh is set:
+#   bash slurm/submit_all.sh              # everything above, in $WORK/phase3
+# On that dataset, once merged:
+#   bash slurm/submit_all.sh train        # only the students
+#   bash slurm/submit_all.sh latent       # the latent GA (position VAE)
+#   bash slurm/submit_all.sh physics      # the latent GA with the physics decoder
+# With the strip-theory wing:
+#   bash slurm/submit_all.sh strip        # law -> shards -> merge -> physics, in $WORK/phase3_strip
+#   bash slurm/submit_all.sh sensitivity  # SB-XC polar +-20 %, on the dataset and command VAE of `strip`
+# On the strip run $WORK/phase3_strip_v2 (made by PHASE3_NAME=phase3_strip_v2 bash slurm/submit_all.sh strip):
 #   bash slurm/submit_all.sh closedloop   # phase 4: closed loop, turbulence, wrong belief
-#   bash slurm/submit_all.sh xc           # phase 5: 20 km cross-country, circling rule vs planned climbs
 #   bash slurm/submit_all.sh distill      # phase 6: the latent GA distilled into a fast generator
+#   bash slurm/submit_all.sh xc           # phase 5: 20 km cross-country, circling rule vs planned climbs
 #   bash slurm/submit_all.sh dagger       # phase 6, DAgger: GA climbs recorded in flight -> redistill -> fly
-#                                       # (after `distill` and the crosscountry_fast run)
-#                                       # (on the cluster strip run, $WORK/phase3_strip_v2)
-#                                       # (needs the strip dataset and command VAE in $WORK/phase3_strip)
+#                                         # (after `distill`, then XC_OUT=crosscountry_fast ... submit_all.sh xc)
+# PHASE3_NAME chooses another folder under $WORK. More in slurm/README.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ "${1:-all}" = "strip" ] || [ "${1:-all}" = "sensitivity" ]; then

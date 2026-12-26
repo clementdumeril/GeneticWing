@@ -21,8 +21,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from geneticwing.closedloop import Belief, LoopConfig, Shifted, fly_closed_loop
+from geneticwing.closedloop import Belief, Flight, LoopConfig, Shifted, fly_closed_loop
 from geneticwing.crosscountry import Guidance, MacCreadyPilot, PlannedClimbPilot, XCTask, _wrap, speed_to_fly
+from geneticwing.flatness import FlatState
 from geneticwing.soaring import LoiterMission, SoaringScenario
 from geneticwing.wind.base import UniformWind
 from geneticwing.wind.thermal import Thermal
@@ -32,7 +33,12 @@ PLANNER_Z_I = 1000.0  # the command planners' canonical thermal depth (their con
 
 @dataclass
 class ThermalEKF:
-    """EKF on ``[W, R, x, y]``: peak lift above the background, radius, centre in the air-mass frame."""
+    """EKF on ``[W, R, x, y]``: peak lift above the background, radius, centre in the air-mass frame.
+
+    The air-mass frame drifts with the wind and coincides with the task's at
+    ``t = 0``: a thermal drifting with the wind stands still in it. Lengths in
+    m, lift in m/s.
+    """
 
     meas_sigma: float = 0.4  # m/s: vario noise and the Gaussian model's error on a real thermal
     q: tuple[float, float, float, float] = (0.02, 0.5, 0.8, 0.8)  # process noise, std per sqrt(s)
@@ -40,10 +46,12 @@ class ThermalEKF:
     P: np.ndarray = field(default_factory=lambda: np.eye(4))
 
     def start(self, xy: np.ndarray, lift: float) -> None:
+        """Start on a thermal believed to be centred at ``xy``, where ``lift`` was measured above the background."""
         self.x = np.array([max(1.5 * lift, 0.8), 40.0, xy[0], xy[1]])
         self.P = np.diag([1.5**2, 20.0**2, 40.0**2, 40.0**2])
 
     def update(self, xy: np.ndarray, lift: float, dt: float) -> None:
+        """Take in ``lift``, measured at ``xy`` above the background, ``dt`` s after the last update."""
         self.P = self.P + np.diag(np.square(self.q)) * max(dt, 0.0)
         W, R, cx, cy = self.x
         dx, dy = xy[0] - cx, xy[1] - cy
@@ -60,16 +68,23 @@ class ThermalEKF:
 
     @property
     def center(self) -> np.ndarray:
+        """Estimated centre ``(2,)``, m, in the air-mass frame."""
         return self.x[2:4]
 
     @property
     def strength(self) -> float:
+        """Estimated peak lift above the background, m/s."""
         return float(self.x[0])
 
 
 @dataclass
 class BlindMixin:
-    """The blind tactician and sensing, shared by the circling rule and the planned climbs."""
+    """The blind tactician and sensing, shared by the circling rule and the planned climbs.
+
+    To be mixed in before a :class:`~geneticwing.crosscountry.MacCreadyPilot`,
+    whose settings and state it uses. The target is -1 while cruising toward
+    the goal and -2 in a climb: the thermal found has no index.
+    """
 
     vario_sigma: float = 0.2  # m/s, white noise on netto
     vario_tau: float = 2.0  # s, filter of the detection
@@ -84,7 +99,7 @@ class BlindMixin:
     vario_seed: int = 0
 
     # -- sensing ---------------------------------------------------------------------------------------
-    def reset(self):
+    def reset(self) -> None:
         super().reset()
         self.vrng = np.random.default_rng(self.vario_seed)
         self.ekf = ThermalEKF()
@@ -93,12 +108,15 @@ class BlindMixin:
         self.final = False
 
     def air_xy(self, task: XCTask, p: np.ndarray, t: float) -> np.ndarray:
+        """Horizontal position ``(2,)`` in the air-mass frame of :class:`ThermalEKF`."""
         return np.asarray(p[:2], float) - np.asarray(task.wind, float) * t
 
     def read_vario(self, w_true: float) -> float:
+        """Netto reading (m/s, positive up): the vertical air velocity ``w_true`` plus white noise."""
         return float(w_true + self.vario_sigma * self.vrng.standard_normal())
 
-    def ekf_step(self, task, t, p, netto):
+    def ekf_step(self, task: XCTask, t: float, p: np.ndarray, netto: float) -> None:
+        """Feed the EKF with a netto reading at ``p``, at most every ``ekf_period`` s."""
         if t - self._last_ekf >= self.ekf_period - 1e-9:
             self.ekf.update(self.air_xy(task, p, t), netto - self.background, t - self._last_ekf)
             self._last_ekf = t
@@ -123,23 +141,31 @@ class BlindMixin:
         return center, max(self.ekf.strength + self.background, 0.2) / shape
 
     # -- the tactician -------------------------------------------------------------------------------
-    def start_climb(self, task, t, p, v, netto):
+    def start_climb(self, task: XCTask, t: float, p: np.ndarray, v: np.ndarray, netto: float) -> None:
+        """Enter a climb: the EKF starts on a thermal centred 10 m ahead."""
         v_air_dir = np.asarray(v[:2], float) / max(float(np.hypot(v[0], v[1])), 1.0)
         self.ekf.start(self.air_xy(task, p, t) + 10.0 * v_air_dir, netto - self.background)
         self._last_ekf = t
         self.mode, self.target, self.climb_start, self.history = "climb", -2, (t, float(p[2])), []
 
-    def end_climb(self, task, t, p):
-        self.climbs.append({"thermal": -2, "t0": self.climb_start[0], "z0": self.climb_start[1], "t1": t,
-                            "z1": float(p[2])})
+    def end_climb(self, task: XCTask, t: float, p: np.ndarray) -> None:
+        """Leave the thermal: log the climb and remember where the thermal is, not to re-enter it (``cooldown``)."""
+        self.climbs.append(
+            {"thermal": -2, "t0": self.climb_start[0], "z0": self.climb_start[1], "t1": t, "z1": float(p[2])}
+        )
         self.left.append((self.ekf.center.copy(), t))
         self.mode, self.target = "glide", -1
 
-    def near_left(self, task, t, p) -> bool:
+    def near_left(self, task: XCTask, t: float, p: np.ndarray) -> bool:
+        """Whether a thermal left less than ``cooldown`` s ago is within ``cooldown_radius``."""
         xy = self.air_xy(task, p, t)
         return any(t - tl < self.cooldown and np.linalg.norm(xy - c) < self.cooldown_radius for c, tl in self.left)
 
     def guidance(self, task: XCTask, t: float, p: np.ndarray, v: np.ndarray, w: np.ndarray) -> Guidance:
+        """One step of the blind pilot, as :meth:`geneticwing.crosscountry.MacCreadyPilot.guidance`.
+
+        The pilot reads only the vertical part of ``w``, through its variometer.
+        """
         ac = task.aircraft
         # (after a planned block the last call is a minute old: the filters only take one step)
         dt = 0.0 if self._last_t is None else min(t - self._last_t, 0.5)
@@ -162,9 +188,13 @@ class BlindMixin:
                 self.history.pop(0)
             rate = (self.history[-1][1] - self.history[0][1]) / max(self.history[-1][0] - self.history[0][0], 1e-6)
             age = t - self.climb_start[0]
-            if (p[2] >= task.z_ceiling or (age > self.climb_window and rate < self.macready)
-                    or (age > self.give_up and self.ekf.strength < self.weak) or t > task.time_limit - 60.0
-                    or self.motor_on):
+            if (
+                p[2] >= task.z_ceiling
+                or (age > self.climb_window and rate < self.macready)
+                or (age > self.give_up and self.ekf.strength < self.weak)
+                or t > task.time_limit - 60.0
+                or self.motor_on
+            ):
                 self.end_climb(task, t, p)
             else:
                 aim = self.ekf.center + np.asarray(task.wind, float) * t
@@ -181,8 +211,13 @@ class BlindMixin:
             self._checked = t
             self.final = self.final_glide_ok(task, p)
         threshold = self.detect_base + self.detect_factor * self.macready
-        if (not self.motor_on and not self.final and p[2] < task.z_ceiling - 30.0
-                and self.vario_f - self.background > threshold and not self.near_left(task, t, p)):
+        if (
+            not self.motor_on
+            and not self.final
+            and p[2] < task.z_ceiling - 30.0
+            and self.vario_f - self.background > threshold
+            and not self.near_left(task, t, p)
+        ):
             self.start_climb(task, t, p, v, self.vario_f)
             return self.guidance(task, t, p, v, w)
         goal = np.asarray(task.goal)
@@ -195,6 +230,7 @@ class BlindMixin:
 
     @property
     def mode_code(self) -> int:
+        """The current mode as in :class:`~geneticwing.crosscountry.XCFlight`."""
         if self.motor_on:
             return 2
         if self.mode == "climb":
@@ -213,29 +249,51 @@ class BlindPlannedPilot(BlindMixin, PlannedClimbPilot):
 
     replan_every: float | None = 10.0
 
-    def fly_block(self, task, t, p, v, a, cl, bank, thrust):
+    def fly_block(
+        self,
+        task: XCTask,
+        t: float,
+        p: np.ndarray,
+        v: np.ndarray,
+        a: np.ndarray,
+        cl: float,
+        bank: float,
+        thrust: float,
+    ) -> Flight:
+        """The block of :meth:`geneticwing.crosscountry.PlannedClimbPilot.fly_block`, planned in the EKF's estimate.
+
+        It is flown without the motor. After each segment the netto readings taken along it, every ``ekf_period`` s,
+        update the EKF, and the next plan is made in the new estimate.
+        """
         ac = task.aircraft
         wind = np.asarray(task.wind, float)
         center, w_star = self.belief_thermal(task, t, float(p[2]))
         v_air = np.asarray(v) - task.air(np.asarray(p), t)
         center_t = tuple(float(x) for x in center)
         situation = SoaringScenario(
-            name="XC climb (blind)", aircraft=ac,
-            wind=UniformWind((wind[0], wind[1], 0.0)) + Thermal(center=center_t, w_star=w_star, z_i=self.planner_z_i(task),
-                                                                drift=tuple(wind)),
-            start=tuple(float(x) for x in p), heading_deg=float(np.degrees(np.arctan2(v_air[0], v_air[1])) % 360.0),
-            airspeed=float(np.linalg.norm(v_air)), horizon=self.block, mission=LoiterMission(center_t, 300.0, drift=tuple(wind[:2])),
-            thrust_max=0.0, n_control=32, strip_wing=task.strip_wing,
+            name="XC climb (blind)",
+            aircraft=ac,
+            wind=UniformWind((wind[0], wind[1], 0.0))
+            + Thermal(center=center_t, w_star=w_star, z_i=self.planner_z_i(task), drift=tuple(wind)),
+            start=tuple(float(x) for x in p),
+            heading_deg=float(np.degrees(np.arctan2(v_air[0], v_air[1])) % 360.0),
+            airspeed=float(np.linalg.norm(v_air)),
+            horizon=self.block,
+            mission=LoiterMission(center_t, 300.0, drift=tuple(wind[:2])),
+            thrust_max=0.0,
+            n_control=32,
+            strip_wing=task.strip_wing,
         )
         span = min(self.block, task.time_limit - t)
-        loop = LoopConfig(duration=max(span, 1.0), replan_every=self.replan_every,
-                          inner_wing_protection=self.inner_wing_protection)
+        loop = LoopConfig(
+            duration=max(span, 1.0), replan_every=self.replan_every, inner_wing_protection=self.inner_wing_protection
+        )
         from dataclasses import replace
 
         loop = replace(loop, tracker=replace(loop.tracker, powered=False))
         air = task.air
 
-        def on_segment(t0, seg):
+        def on_segment(t0: float, seg: FlatState) -> Belief:
             last = None
             for j in range(len(seg.t)):
                 ts = t + t0 + float(seg.t[j])
@@ -252,12 +310,27 @@ class BlindPlannedPilot(BlindMixin, PlannedClimbPilot):
             return Belief((float(c0[0]), float(c0[1])), float(ws), (float(wind[0]), float(wind[1])))
 
         belief = Belief(center_t, float(w_star), (float(wind[0]), float(wind[1])))
-        return fly_closed_loop(situation, Shifted(air, t), belief, self.planner, loop, self.rng,
-                               initial=(v, a, cl, bank, thrust), on_segment=on_segment)
+        return fly_closed_loop(
+            situation,
+            Shifted(air, t),
+            belief,
+            self.planner,
+            loop,
+            self.rng,
+            initial=(v, a, cl, bank, thrust),
+            on_segment=on_segment,
+        )
 
-    def after_block(self, task, t, p, z0, duration):
+    def after_block(self, task: XCTask, t: float, p: np.ndarray, z0: float, duration: float) -> None:
+        """Stay or leave, as :meth:`geneticwing.crosscountry.PlannedClimbPilot.after_block`, or leave a thermal the EKF
+        finds too weak or an altitude below the floor."""
         rate = (float(p[2]) - z0) / max(duration, 1e-6)
         age = t - self.climb_start[0]
-        if (p[2] >= task.z_ceiling or rate < self.macready or t > task.time_limit - 60.0
-                or (age > self.give_up and self.ekf.strength < self.weak) or p[2] < task.z_floor):
+        if (
+            p[2] >= task.z_ceiling
+            or rate < self.macready
+            or t > task.time_limit - 60.0
+            or (age > self.give_up and self.ekf.strength < self.weak)
+            or p[2] < task.z_floor
+        ):
             self.end_climb(task, t, p)

@@ -1,3 +1,5 @@
+"""S0: the planned glide is the steady glide, and the tracker flies it in calm and gusty air."""
+
 import numpy as np
 import pytest
 
@@ -46,6 +48,7 @@ def test_crosswind_crab_keeps_the_ground_track(problem):
     assert np.linalg.norm(v0 - [0.0, 4.0, 0.0]) == pytest.approx(12.5)
 
 
+@pytest.mark.slow
 def test_closed_loop_flight_follows_the_plan(problem, plan):
     reference = plan.sample(2000)
     calm = simulate_tracking(AC, reference, problem.wind, reference.position[0], reference.velocity[0])

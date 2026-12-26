@@ -18,6 +18,10 @@ faster orbit, and the better of the two solutions is kept: the teacher's
 failures all end with the inner wing stalled, and a faster orbit (lower lift
 coefficient) rescues half of them (``phase3_unsolved.py``; ``geneticwing.policies.law_seeds``).
 
+Reads no file, or the law given by ``--theta``. Writes ``<out>/<name>.npz``: the
+law ``theta``, the ``platform``, one ``rec_*`` row per feasible solution and one
+``teacher_*`` row per instance.
+
 Run, whole dataset at once: ``python scenarios/phase3_dataset.py --train 600 --test 80``
 (writes ``results/phase3/dataset.npz``). On a cluster, in shards sharing one law:
 
@@ -29,23 +33,30 @@ Run, whole dataset at once: ``python scenarios/phase3_dataset.py --train 600 --t
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from geneticwing.benchmarks import (PLATFORMS, heading_frame_context, platform, s1_family, strip_wing_of,  # noqa: E402
-                                    weather_family, with_margins)
-from geneticwing.planning.local import solve_local  # noqa: E402
-from geneticwing.policies import law_seeds, seed_theta, simulate_law, tune_law  # noqa: E402
-from geneticwing.seeding import fit_genome  # noqa: E402
-from geneticwing.soaring import SoaringProblem  # noqa: E402
+from geneticwing.benchmarks import (
+    PLATFORMS,
+    heading_frame_context,
+    platform,
+    s1_family,
+    strip_wing_of,
+    weather_family,
+    with_margins,
+)
+from geneticwing.planning.local import solve_local
+from geneticwing.policies import law_seeds, seed_theta, simulate_law, tune_law
+from geneticwing.seeding import fit_genome
+from geneticwing.soaring import SoaringProblem
 
 LAW_TRAINING = tuple(range(90_000, 90_004))
 LAW_BUDGET = 1_200
@@ -91,16 +102,36 @@ def tune_family_law(budget: int, family: str = "s1", plat: str = "sbxc") -> tupl
     return tune_law(train_problems, budget, np.random.default_rng(3))
 
 
-def generate(instances, splits, theta, nlp_budget, workers, start, path: Path, strip: bool = False,
-             family: str = "s1", plat: str = "sbxc") -> None:
+def generate(
+    instances,
+    splits,
+    theta,
+    nlp_budget,
+    workers,
+    start,
+    path: Path,
+    strip: bool = False,
+    family: str = "s1",
+    plat: str = "sbxc",
+) -> None:
     """Solve ``instances`` and save one dataset file (a full dataset or a shard)."""
-    records = {"instance": [], "context": [], "heading_context": [], "genome": [], "cost": [], "ccw": [], "seed": [],
-               "split": []}
+    records = {
+        "instance": [],
+        "context": [],
+        "heading_context": [],
+        "genome": [],
+        "cost": [],
+        "ccw": [],
+        "seed": [],
+        "split": [],
+    }
     teacher = {"instance": [], "best_cost": [], "law_cost": [], "feasible_modes": []}
     split_of = dict(zip(instances, splits))
     with ProcessPoolExecutor(max_workers=workers) as pool:
         jobs = [(i, theta, nlp_budget, strip, family, plat) for i in instances]
-        for k, (instance, (context, heading_context), solutions) in enumerate(pool.map(solve_instance, jobs, chunksize=4)):
+        for k, (instance, (context, heading_context), solutions) in enumerate(
+            pool.map(solve_instance, jobs, chunksize=4)
+        ):
             feasible = [s for s in solutions if s["feasible"]]
             for s in feasible:
                 records["instance"].append(instance)
@@ -139,10 +170,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--train", type=int, default=700, help="whole-dataset mode: instances 0 .. train-1")
     parser.add_argument("--test", type=int, default=100, help="whole-dataset mode: the next instances")
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
-    parser.add_argument("--out", type=Path, default=Path("results/phase3"))
-    parser.add_argument("--law-budget", type=int, default=LAW_BUDGET)
-    parser.add_argument("--nlp-budget", type=int, default=NLP_BUDGET)
+    parser.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)")
+    parser.add_argument("--out", type=Path, default=Path("results/phase3"), help="output folder")
+    parser.add_argument("--law-budget", type=int, default=LAW_BUDGET, help="GA evaluations to tune the law")
+    parser.add_argument("--nlp-budget", type=int, default=NLP_BUDGET, help="evaluations per SLSQP run")
     parser.add_argument("--tune-law-only", action="store_true", help="tune the law, save <out>/theta.npy, stop")
     parser.add_argument("--theta", type=Path, help="reuse a tuned law instead of tuning one")
     parser.add_argument("--first", type=int, help="shard mode: first instance id")
@@ -150,10 +181,18 @@ def main() -> None:
     parser.add_argument("--split", choices=("train", "test"), default="train", help="shard mode: split label")
     parser.add_argument("--name", default="dataset", help="output file name, without .npz")
     parser.add_argument("--strip", action="store_true", help="teacher and scoring with the strip-theory wing")
-    parser.add_argument("--family", choices=sorted(FAMILIES), default="s1",
-                        help="s1: the S1 family; weather: real-weather ranges, Allen's thermal, z_i in the context")
-    parser.add_argument("--platform", choices=PLATFORMS, default="sbxc",
-                        help="the aircraft (geneticwing.benchmarks.platform); saved in the dataset for the next steps")
+    parser.add_argument(
+        "--family",
+        choices=sorted(FAMILIES),
+        default="s1",
+        help="s1: the S1 family; weather: real-weather ranges, Allen's thermal, z_i in the context",
+    )
+    parser.add_argument(
+        "--platform",
+        choices=PLATFORMS,
+        default="sbxc",
+        help="the aircraft (geneticwing.benchmarks.platform); saved in the dataset for the next steps",
+    )
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -175,8 +214,18 @@ def main() -> None:
     else:
         instances = list(range(args.train + args.test))
         splits = ["train" if i < args.train else "test" for i in instances]
-    generate(instances, splits, theta, args.nlp_budget, args.workers, start, args.out / f"{args.name}.npz", args.strip,
-             args.family, args.platform)
+    generate(
+        instances,
+        splits,
+        theta,
+        args.nlp_budget,
+        args.workers,
+        start,
+        args.out / f"{args.name}.npz",
+        args.strip,
+        args.family,
+        args.platform,
+    )
 
 
 if __name__ == "__main__":

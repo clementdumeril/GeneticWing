@@ -1,6 +1,11 @@
 """Small hyperparameter sweep of the real-coded GA on training instances (S1, S3).
 
-Run: ``python scenarios/ga_tuning.py [--workers 8]``
+Twelve settings (population, SBX spread, mutation rate) on four training
+instances, 20,000 evaluations each. Reads no file and writes none: the
+settings are printed, best mean fitness first. Phase 2 uses the population of
+50 it picked.
+
+Run: ``python scenarios/ga_tuning.py --workers 4``
 """
 
 from __future__ import annotations
@@ -13,11 +18,11 @@ from concurrent.futures import ProcessPoolExecutor
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from geneticwing.benchmarks import SCENARIOS  # noqa: E402
-from geneticwing.evolution import RealGA  # noqa: E402
-from geneticwing.soaring import SoaringProblem  # noqa: E402
+from geneticwing.benchmarks import SCENARIOS
+from geneticwing.evolution import RealGA
+from geneticwing.soaring import SoaringProblem
 
 BUDGET = 20_000
 INSTANCES = (100, 101)
@@ -32,13 +37,15 @@ def run(job):
     scenario, instance, population, eta_c, scale = job
     problem = SoaringProblem(SCENARIOS[scenario](instance))
     ga = RealGA(population=population, eta_crossover=eta_c, mutation_rate=scale / problem.dim)
-    result = ga.minimize(problem.fitness, problem.dim, BUDGET, np.random.default_rng(instance), problem.straight_genome()[None])
+    result = ga.minimize(
+        problem.fitness, problem.dim, BUDGET, np.random.default_rng(instance), problem.straight_genome()[None]
+    )
     return job, result.f
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
+    parser.add_argument("--workers", type=int, default=os.cpu_count(), help="parallel processes (default: all cores)")
     args = parser.parse_args()
     configs = list(itertools.product(*GRID.values()))
     jobs = [(sc, inst, *cfg) for cfg in configs for sc in ("S1", "S3") for inst in INSTANCES]

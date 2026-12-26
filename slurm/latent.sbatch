@@ -1,7 +1,7 @@
 #!/bin/bash
 # Genetic search in the latent space of a conditional VAE, on one whole CPU node:
 # VAEs trained with all cores, then latent searches spread over the cores.
-# Writes $DATA/latent/ (summary, weights).
+# Needs $DATA/dataset.npz. Writes $DATA/latent/ (summary, weights).
 #SBATCH --job-name=gw-latent
 #SBATCH --nodes=1
 #SBATCH --output=%x-%j.out

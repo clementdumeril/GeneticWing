@@ -1,6 +1,7 @@
 #!/bin/bash
 # Phase 5: the cross-country benchmark (20 km tasks, classic circling against planned climbs), one CPU node.
-# Needs $DATA/physics/command_vae_d16.pt. Writes $DATA/crosscountry/.
+# Needs $DATA/physics/command_vae_d16.pt; flies the fast pilots too if $DATA/distill/distilled_flow.pt exists.
+# Writes $DATA/$XC_OUT/ (default: crosscountry).
 #SBATCH --job-name=gw-xc
 #SBATCH --nodes=1
 #SBATCH --output=%x-%j.out
